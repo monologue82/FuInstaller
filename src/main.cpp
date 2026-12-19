@@ -126,8 +126,8 @@ namespace
 		float progDisp = 0;
 		float phaseAnim = 1;
 		float shimmerPhase = 0;
-		float indicatorY = (float)(kStepBaseY + 11);
-		float indicatorTarget = (float)(kStepBaseY + 11);
+		float indicatorY = (float)(kStepBaseY - 1);
+		float indicatorTarget = (float)(kStepBaseY - 1);
 		int activeStep = -1;
 		int lastProgSet = -1;
 		std::wstring shownPhase;
@@ -547,7 +547,7 @@ namespace
 		// 2) sidebar step indicator: glides smoothly to the active step
 		{
 			int step = StepForStage(s);
-			g_anim.indicatorTarget = (float)(kStepBaseY + step * kStepHeight + 11);
+			g_anim.indicatorTarget = (float)(kStepBaseY + step * kStepHeight - 1);
 			float k = 1.0f - (float)std::exp(-dt * 8.5f);
 			g_anim.indicatorY += (g_anim.indicatorTarget - g_anim.indicatorY) * k;
 			if (std::fabs(g_anim.indicatorTarget - g_anim.indicatorY) < 0.4f) g_anim.indicatorY = g_anim.indicatorTarget;
@@ -769,12 +769,10 @@ namespace
 <UIControl size="100%,100%" align="Absolute" bgColor="28,30,27,255">
   <UIControl name="content" frame="0,0,800,572" align="Absolute" alpha="0" bgColor="0,0,0,0">
 
-    <UIControl frame="26,30,56,56" align="Absolute" bgColor="96,145,128,255" frameRound="28" />
-    <UILabel frame="26,42,56,32" text="F" font="Microsoft YaHei UI" fontSize="25" fontBold="true" fontColor="245,247,244,255" textAlign="5" />
-    <UILabel frame="96,42,140,24" text="FuFumidi" font="Microsoft YaHei UI" fontSize="17" fontBold="true" fontColor="232,233,229,255" />
-    <UILabel frame="96,68,150,18" text="便携安装器 v1.0.0" font="Microsoft YaHei UI" fontSize="11" fontColor="140,142,136,255" />
+    <UILabel frame="26,40,180,24" text="FuFumidi" font="Microsoft YaHei UI" fontSize="17" fontBold="true" fontColor="232,233,229,255" />
+    <UILabel frame="26,66,180,18" text="便携安装器 v1.0.0" font="Microsoft YaHei UI" fontSize="11" fontColor="140,142,136,255" />
 
-    <UIControl name="indicator" frame="22,155,3,18" align="Absolute" bgColor="90,141,250,255" frameRound="1.5" />
+    <UIControl name="indicator" frame="22,143,3,18" align="Absolute" bgColor="90,141,250,255" frameRound="1.5" />
     <UILabel name="step0" frame="44,144,180,22" text="获取最新版本" font="Microsoft YaHei UI" fontSize="13" fontColor="138,140,133,255" />
     <UILabel name="step1" frame="44,184,180,22" text="安装设置" font="Microsoft YaHei UI" fontSize="13" fontColor="138,140,133,255" />
     <UILabel name="step2" frame="44,224,180,22" text="下载与解压" font="Microsoft YaHei UI" fontSize="13" fontColor="138,140,133,255" />
