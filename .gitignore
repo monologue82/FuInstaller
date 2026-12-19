@@ -1,0 +1,7 @@
+build/
+dist/
+*.o
+*.res
+*.log
+*.png.bak
+tmp/
