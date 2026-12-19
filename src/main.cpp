@@ -38,6 +38,7 @@ namespace
 		int progressTarget = 0;
 		ReleaseInfo release;
 		Source source = Source::GitHub;
+		DepsSource depsSource = DepsSource::CN;
 		std::wstring lastInstallDir;
 		std::wstring note;
 	} g_sh;
@@ -50,6 +51,7 @@ namespace
 		bool detailError = false;
 		int progressTarget = 0;
 		Source source = Source::GitHub;
+		DepsSource depsSource = DepsSource::CN;
 		std::wstring lastInstallDir;
 		std::wstring note;
 	};
@@ -70,6 +72,7 @@ namespace
 		s.detailError = g_sh.detailError;
 		s.progressTarget = g_sh.progressTarget;
 		s.source = g_sh.source;
+		s.depsSource = g_sh.depsSource;
 		s.lastInstallDir = g_sh.lastInstallDir;
 		s.note = g_sh.note;
 		return s;
@@ -97,6 +100,7 @@ namespace
 	Ctrl::UIButton* g_browseBtn = nullptr;
 	Ctrl::UIButton* g_installBtn = nullptr;
 	Ctrl::UIComBox* g_sourceBox = nullptr;
+	Ctrl::UIComBox* g_depsBox = nullptr;
 	Ctrl::UIProgressBar* g_prog = nullptr;
 	MWindowCtx* g_ctx = nullptr;
 	Window::UIWindowBasic* g_base = nullptr;
@@ -226,7 +230,7 @@ namespace
 			if (!existing.empty())
 				hint = L"检测到已有 FuFumidi v" + existing + L"，将原地覆盖升级（FuFumidiData 数据保留）";
 			else
-				hint = L"将新建独立目录并解压完整运行环境";
+				hint = L"将新建独立目录，解压完整环境并安装 Python 依赖";
 			if (!s.note.empty()) hint = s.note + L" · " + hint;
 		}
 		std::lock_guard<std::mutex> lk(g_sh.mtx);
@@ -299,10 +303,12 @@ namespace
 	void StartInstall(const std::wstring& targetDir)
 	{
 		ReleaseInfo rel;
+		DepsSource depsSrc = DepsSource::CN;
 		{
 			std::lock_guard<std::mutex> lk(g_sh.mtx);
 			if (g_sh.installing || !g_sh.resolveOk) return;
 			g_sh.installing = true;
+			depsSrc = g_sh.depsSource;
 			g_sh.stage = Stage::Installing;
 			g_sh.phase = L"正在准备安装…";
 			g_sh.info.clear();
@@ -311,7 +317,7 @@ namespace
 			g_sh.progressTarget = 0;
 			rel = g_sh.release;
 		}
-		std::thread([rel, targetDir]()
+		std::thread([rel, targetDir, depsSrc]()
 		{
 			InstallCallbacks cb;
 			cb.onStage = [](const std::wstring& title)
@@ -331,7 +337,7 @@ namespace
 			};
 			cb.isCanceled = []() { return false; };
 
-			InstallOutcome r = RunInstall(rel, targetDir, cb);
+			InstallOutcome r = RunInstall(rel, targetDir, depsSrc, cb);
 			std::lock_guard<std::mutex> lk(g_sh.mtx);
 			g_sh.installing = false;
 			if (r.ok)
@@ -340,7 +346,7 @@ namespace
 				g_sh.progressTarget = 1000;
 				g_sh.phase = L"安装完成";
 				g_sh.info = L"FuFumidi v" + rel.version + L" 已安装到 " + r.installDir;
-				g_sh.detail = L"点击「启动 FuFumidi」立即运行；之后可整体拷贝或删除该目录";
+				g_sh.detail = L"Python 依赖已就绪；点击「启动 FuFumidi」立即运行，目录可整体拷贝或删除";
 				g_sh.detailError = false;
 				g_sh.lastInstallDir = r.installDir;
 			}
@@ -426,6 +432,11 @@ namespace
 		return index == 1 ? L"  CNB（国内镜像）" : L"  GitHub";
 	}
 
+	std::wstring DepsDisplayText(int index)
+	{
+		return index == 1 ? L"  官方 PyPI（国外）" : L"  国内镜像（清华 / 阿里）";
+	}
+
 	// ---------------------------------------------------------------- animations
 	void ApplyLabel(Ctrl::UILabel* label, std::wstring& cache, const std::wstring& text)
 	{
@@ -509,6 +520,7 @@ namespace
 		{
 			sourceApplied = (int)sourceEnabled;
 			if (g_sourceBox) g_sourceBox->SetEnabled(sourceEnabled);
+			if (g_depsBox) g_depsBox->SetEnabled(sourceEnabled);
 		}
 	}
 
@@ -775,7 +787,7 @@ namespace
     <UIControl name="indicator" frame="22,143,3,18" align="Absolute" bgColor="90,141,250,255" frameRound="1.5" />
     <UILabel name="step0" frame="44,144,180,22" text="获取最新版本" font="Microsoft YaHei UI" fontSize="13" fontColor="138,140,133,255" />
     <UILabel name="step1" frame="44,184,180,22" text="安装设置" font="Microsoft YaHei UI" fontSize="13" fontColor="138,140,133,255" />
-    <UILabel name="step2" frame="44,224,180,22" text="下载与解压" font="Microsoft YaHei UI" fontSize="13" fontColor="138,140,133,255" />
+    <UILabel name="step2" frame="44,224,180,22" text="下载与安装" font="Microsoft YaHei UI" fontSize="13" fontColor="138,140,133,255" />
     <UILabel name="step3" frame="44,264,180,22" text="安装完成" font="Microsoft YaHei UI" fontSize="13" fontColor="138,140,133,255" />
 
     <UILabel frame="26,534,220,18" text="FuFumidi 便携版 · 独立目录" font="Microsoft YaHei UI" fontSize="11" fontColor="106,108,102,255" />
@@ -802,9 +814,11 @@ namespace
       <UIEditBox name="dirEdit" frame="18,34,378,38" style="fi_edit" autoSize="false" inset="12,9,12,9" />
       <UIButton name="browseBtn" frame="404,34,74,38" style="fi_ghost" autoSize="false" text="浏览…" font="Microsoft YaHei UI" fontSize="13" fontColor="226,228,222,255" textAlign="5" />
       <UILabel frame="18,84,120,18" text="下载源" font="Microsoft YaHei UI" fontSize="12" fontColor="140,142,136,255" />
-      <UIComBox name="sourceBox" frame="18,106,250,36" autoSize="false" style="fi_combo" listStyle="fi_combo_list" itemStyle="fi_combo_item" itemHeight="32" menuHeight="76" iFont="Microsoft YaHei UI" iFontSize="13" iFontColor="226,228,222,255" iTextAlign="4" font="Microsoft YaHei UI" fontSize="13" fontColor="228,230,225,255" textAlign="4" inset="14,0,14,0" barWidth="6" button="false" />
-      <UILabel frame="244,116,18,16" text="▾" font="Microsoft YaHei UI" fontSize="12" fontColor="140,142,136,255" msgLgnore="true" msgFilter="true" />
-      <UILabel frame="288,112,196,22" text="CNB 缺包时自动改用 GitHub" font="Microsoft YaHei UI" fontSize="11" fontColor="112,114,108,255" />
+      <UILabel frame="257,84,120,18" text="依赖源" font="Microsoft YaHei UI" fontSize="12" fontColor="140,142,136,255" />
+      <UIComBox name="sourceBox" frame="18,106,221,36" autoSize="false" style="fi_combo" listStyle="fi_combo_list" itemStyle="fi_combo_item" itemHeight="32" menuHeight="76" iFont="Microsoft YaHei UI" iFontSize="13" iFontColor="226,228,222,255" iTextAlign="4" font="Microsoft YaHei UI" fontSize="13" fontColor="228,230,225,255" textAlign="4" inset="14,0,14,0" barWidth="6" button="false" />
+      <UIComBox name="depsBox" frame="257,106,221,36" autoSize="false" style="fi_combo" listStyle="fi_combo_list" itemStyle="fi_combo_item" itemHeight="32" menuHeight="76" iFont="Microsoft YaHei UI" iFontSize="13" iFontColor="226,228,222,255" iTextAlign="4" font="Microsoft YaHei UI" fontSize="13" fontColor="228,230,225,255" textAlign="4" inset="14,0,14,0" barWidth="6" button="false" />
+      <UILabel frame="211,116,18,16" text="▾" font="Microsoft YaHei UI" fontSize="12" fontColor="140,142,136,255" msgLgnore="true" msgFilter="true" />
+      <UILabel frame="450,116,18,16" text="▾" font="Microsoft YaHei UI" fontSize="12" fontColor="140,142,136,255" msgLgnore="true" msgFilter="true" />
     </UIControl>
 
     <UIProgBar name="prog" frame="260,420,496,8" style="fi_progress" maxValue="1000" value="0" />
@@ -831,6 +845,15 @@ namespace
 		if (MUIEVENT(Event_Mouse_LClick, L"browseBtn"))
 		{
 			OnBrowseClick();
+			return true;
+		}
+		if (event == Event_ListBox_ItemChanged && control == g_depsBox)
+		{
+			if (g_depsBox) g_depsBox->SetText(DepsDisplayText((int)param));
+			{
+				std::lock_guard<std::mutex> lk(g_sh.mtx);
+				g_sh.depsSource = ((int)param == 1) ? DepsSource::Global : DepsSource::CN;
+			}
 			return true;
 		}
 		if (event == Event_ListBox_ItemChanged && control == g_sourceBox)
@@ -895,7 +918,9 @@ namespace
 		if (!s.empty()) src = s;
 		dir = argValue(L"--install");
 		Source source = (util::ToLower(src) == L"cnb") ? Source::CNB : Source::GitHub;
-		LogLine(L"headless resolve, source=" + std::wstring(source == Source::CNB ? L"cnb" : L"github"));
+		std::wstring ds = argValue(L"--deps-source");
+		DepsSource depsSource = (util::ToLower(ds) == L"global") ? DepsSource::Global : DepsSource::CN;
+		LogLine(L"headless resolve, source=" + std::wstring(source == Source::CNB ? L"cnb" : L"github") + L" deps=" + std::wstring(depsSource == DepsSource::Global ? L"global" : L"cn"));
 		ReleaseInfo rel;
 		std::wstring err;
 		if (!ResolveLatest(source, rel, err))
@@ -912,7 +937,7 @@ namespace
 		cb.onStatus = [](const std::wstring& t) { static int n = 0; if (++n % 8 == 0) LogLine(L"  " + t); };
 		cb.onProgress = [](int p) { static int last = -1; if (p / 100 != last / 100) { last = p; LogLine(L"  progress " + std::to_wstring(p) + L"/1000"); } };
 		cb.isCanceled = []() { return false; };
-		InstallOutcome r = RunInstall(rel, dir, cb);
+		InstallOutcome r = RunInstall(rel, dir, depsSource, cb);
 		if (r.ok) { LogLine(L"INSTALL OK -> " + r.installDir); return 0; }
 		LogLine(L"INSTALL FAILED: " + r.error);
 		return 1;
@@ -1013,6 +1038,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int)
 		g_browseBtn = root->Child<Ctrl::UIButton>(L"browseBtn");
 		g_installBtn = root->Child<Ctrl::UIButton>(L"installBtn");
 		g_sourceBox = root->Child<Ctrl::UIComBox>(L"sourceBox");
+		g_depsBox = root->Child<Ctrl::UIComBox>(L"depsBox");
 		g_prog = root->Child<Ctrl::UIProgressBar>(L"prog");
 
 		if (g_dirEdit)
@@ -1038,6 +1064,18 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int)
 			g_sourceBox->SetCurSelItem(0, false);
 			g_sourceBox->SetText(SourceDisplayText(0));
 			g_suppressSourceEvent = false;
+		}
+		if (g_depsBox)
+		{
+			g_depsBox->DeleteAllItem(true, false);
+			Ctrl::ListItem* d0 = new Ctrl::ListItem();
+			d0->SetText(L"国内镜像（清华 / 阿里）");
+			g_depsBox->AddItem(d0, -1, false);
+			Ctrl::ListItem* d1 = new Ctrl::ListItem();
+			d1->SetText(L"官方 PyPI（国外）");
+			g_depsBox->AddItem(d1, -1, false);
+			g_depsBox->SetCurSelItem(0, false);
+			g_depsBox->SetText(DepsDisplayText(0));
 		}
 		g_anim.cValVer = L"正在获取…";
 		g_anim.cValDate = L"—";

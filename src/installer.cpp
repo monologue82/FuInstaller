@@ -208,6 +208,19 @@ namespace
 		return ok;
 	}
 
+	bool ReadTextFileUtf8(const std::wstring& path, std::string& out)
+	{
+		HANDLE h = CreateFileW(LongPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (h == INVALID_HANDLE_VALUE) return false;
+		LARGE_INTEGER li = {};
+		if (!GetFileSizeEx(h, &li) || li.QuadPart > 8LL * 1024 * 1024) { CloseHandle(h); return false; }
+		out.resize((size_t)li.QuadPart);
+		DWORD got = 0;
+		bool ok = out.empty() || (ReadFile(h, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size());
+		CloseHandle(h);
+		return ok;
+	}
+
 	bool EndsWith(const std::wstring& s, const std::wstring& suffix)
 	{
 		return util::EndsWithI(s, suffix);
@@ -431,7 +444,255 @@ bool ResolveLatest(Source src, ReleaseInfo& out, std::wstring& err)
 	}
 }
 
-InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir, const InstallCallbacks& cb)
+// ---------------------------------------------------------------- python dependency step
+namespace
+{
+	bool RunProcessCapture(const std::wstring& exe, const std::wstring& args, const std::wstring& workDir,
+		std::string& out, DWORD& exitCode, std::wstring& err,
+		const std::function<void(double)>& onTick, const std::function<bool()>& isCanceled, unsigned long long timeoutMs)
+	{
+		exitCode = 0;
+		SECURITY_ATTRIBUTES sa = {};
+		sa.nLength = sizeof(sa);
+		sa.bInheritHandle = TRUE;
+		HANDLE rd = nullptr, wr = nullptr;
+		if (!CreatePipe(&rd, &wr, &sa, 0))
+		{
+			err = util::Win32ErrorText(GetLastError());
+			return false;
+		}
+		SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+		HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+		STARTUPINFOW si = {};
+		si.cb = sizeof(si);
+		si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+		si.wShowWindow = SW_HIDE;
+		si.hStdInput = nul;
+		si.hStdOutput = wr;
+		si.hStdError = wr;
+		std::wstring cmd = L"\"" + exe + L"\" " + args;
+		PROCESS_INFORMATION pi = {};
+		auto t0 = std::chrono::steady_clock::now();
+		BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+			workDir.empty() ? nullptr : workDir.c_str(), &si, &pi);
+		DWORD spawnErr = GetLastError();
+		CloseHandle(wr);
+		if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+		if (!ok)
+		{
+			CloseHandle(rd);
+			err = util::Win32ErrorText(spawnErr);
+			return false;
+		}
+		auto drain = [&]()
+		{
+			for (;;)
+			{
+				DWORD avail = 0;
+				if (!PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) break;
+				char buf[8192];
+				DWORD want = avail > (DWORD)sizeof(buf) ? (DWORD)sizeof(buf) : avail;
+				DWORD got = 0;
+				if (!ReadFile(rd, buf, want, &got, nullptr) || got == 0) break;
+				if (out.size() < 512 * 1024) out.append(buf, got);
+			}
+		};
+		bool killed = false;
+		for (;;)
+		{
+			drain();
+			if (WaitForSingleObject(pi.hProcess, WAIT_TIMEOUT) == WAIT_OBJECT_0) break;
+			double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+			if (isCanceled && isCanceled())
+			{
+				TerminateProcess(pi.hProcess, 1);
+				killed = true;
+				err = L"已取消";
+				break;
+			}
+			if (secs * 1000.0 > (double)timeoutMs)
+			{
+				TerminateProcess(pi.hProcess, 1);
+				killed = true;
+				err = L"依赖安装超时";
+				break;
+			}
+			if (onTick) onTick(secs);
+			Sleep(60);
+		}
+		if (!killed) WaitForSingleObject(pi.hProcess, 5000);
+		drain();
+		GetExitCodeProcess(pi.hProcess, &exitCode);
+		CloseHandle(pi.hThread);
+		CloseHandle(pi.hProcess);
+		CloseHandle(rd);
+		return !killed;
+	}
+
+	struct DepsOutcome
+	{
+		bool ok = true;
+		bool skipped = false;
+		std::wstring detail;
+		std::wstring error;
+	};
+
+	// Runs the installed app's own engine/deps.py ("install --group all") with the bundled Python.
+	// When the portable zip already ships the full site-packages this only verifies every group
+	// (~20 s, no network needed); if anything is missing or broken it pip-installs it from the
+	// mirror chain baked into deps.py.
+	DepsOutcome EnsurePythonDeps(const std::wstring& dir, DepsSource depsSource,
+		const std::function<void(const std::wstring&)>& status,
+		const std::function<void(int)>& progress,
+		const std::function<bool()>& canceled)
+	{
+		DepsOutcome r;
+		const std::wstring py = dir + L"\\resources\\python\\python.exe";
+		const std::wstring engineDir = dir + L"\\resources\\app.asar.unpacked\\engine";
+		const std::wstring depsPy = engineDir + L"\\deps.py";
+		if (!FileExists(py) || !FileExists(depsPy))
+		{
+			r.skipped = true;
+			r.detail = L"未找到 Python 运行时或依赖脚本，已跳过依赖检查";
+			return r;
+		}
+		const bool global = depsSource == DepsSource::Global;
+		const wchar_t* srcLabel = global ? L"官方 PyPI（国外）" : L"国内镜像（清华 / 阿里）";
+		status(util::Format(L"检查 Python 依赖（%s）…", srcLabel));
+		progress(880);
+		// Never let a stale global PYTHONPATH/PYTHONHOME hijack the bundled runtime.
+		SetEnvironmentVariableW(L"PYTHONHOME", nullptr);
+		SetEnvironmentVariableW(L"PYTHONPATH", nullptr);
+		SetEnvironmentVariableW(L"PYTHONSTARTUP", nullptr);
+		SetEnvironmentVariableW(L"PYTHONUTF8", L"1");
+		SetEnvironmentVariableW(L"PYTHONIOENCODING", L"utf-8");
+		SetEnvironmentVariableW(L"FUFUMIDI_DEP_SOURCE", global ? L"global" : L"cn");
+
+		// The shipped deps.py hard-codes its mirror tables (domestic mirrors first). To honour the
+		// user's 国内/国外 choice without touching the installed app files, run a temp copy of the
+		// script with the tables overridden right before __main__.
+		std::wstring scriptPath = depsPy;
+		std::wstring tmpScript;
+		{
+			std::string src;
+			if (ReadTextFileUtf8(depsPy, src))
+			{
+				size_t anchor = src.rfind("if __name__");
+				if (anchor != std::string::npos)
+				{
+					std::string over = "\n# ---- FuInstaller: dependency source override ----\n";
+					if (global)
+					{
+						over += "MIRRORS = [\"https://pypi.org/simple\", None]\n";
+						over += "GIT_MIRROR_PREFIXES = [\"https://github.com/\"]\n";
+						over += "RAW_MIRROR_PREFIXES = [\"https://raw.githubusercontent.com/\"]\n";
+					}
+					else
+					{
+						over += "MIRRORS = [\"https://pypi.tuna.tsinghua.edu.cn/simple\", \"https://mirrors.aliyun.com/pypi/simple\", \"https://pypi.org/simple\", None]\n";
+						over += "GIT_MIRROR_PREFIXES = [\"https://gh.jasonzeng.dev/https://github.com/\", \"https://ghfast.top/https://github.com/\", \"https://gh-proxy.com/https://github.com/\", \"https://github.com/\"]\n";
+						over += "RAW_MIRROR_PREFIXES = [\"https://gh.jasonzeng.dev/https://raw.githubusercontent.com/\", \"https://ghfast.top/https://raw.githubusercontent.com/\", \"https://gh-proxy.com/https://raw.githubusercontent.com/\", \"https://raw.githubusercontent.com/\"]\n";
+					}
+					std::string patched = src.substr(0, anchor) + over + src.substr(anchor);
+					wchar_t tmpDir[MAX_PATH] = { 0 };
+					GetTempPathW(_countof(tmpDir), tmpDir);
+					std::wstring d = std::wstring(tmpDir) + L"FuInstaller";
+					CreateDirectoryW(d.c_str(), nullptr);
+					tmpScript = d + L"\\deps_fi_" + std::to_wstring((unsigned long)GetCurrentProcessId()) + L".py";
+					if (WriteTextFileUtf8(tmpScript, patched)) scriptPath = tmpScript;
+					else tmpScript.clear();
+				}
+			}
+		}
+
+		std::string out;
+		DWORD code = 0;
+		std::wstring perr;
+		auto tick = [&](double secs)
+		{
+			int creep = 880 + std::min(50, (int)(secs * 0.8));
+			progress(creep);
+			if (secs >= 3.0)
+				status(util::Format(L"正在检查并补装 Python 依赖（%s）… 已用时 %d 秒", srcLabel, (int)secs));
+		};
+		bool started = RunProcessCapture(py, L"\"" + scriptPath + L"\" install --group all", engineDir, out, code, perr, tick, canceled, 45ULL * 60 * 1000);
+		if (!tmpScript.empty()) DeleteFileW(LongPath(tmpScript).c_str());
+		if (!started)
+		{
+			r.ok = false;
+			r.error = (perr == L"已取消") ? L"已取消" : (L"无法执行 Python 依赖检查：" + perr);
+			return r;
+		}
+
+		bool sawResult = false, anyFail = false;
+		std::wstring lastErr, lastLine;
+		std::vector<std::wstring> installed;
+		size_t pos = 0;
+		const std::string tag = "###RESULT ";
+		while (pos < out.size())
+		{
+			size_t nl = out.find('\n', pos);
+			std::string line = out.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+			pos = (nl == std::string::npos) ? out.size() : nl + 1;
+			while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+			if (line.empty()) continue;
+			lastLine = util::Utf8ToWide(line);
+			if (line.compare(0, tag.size(), tag) != 0) continue;
+			JsonValue v;
+			if (!JsonParse(line.substr(tag.size()), v) || v.type != JsonValue::Type::Obj) continue;
+			sawResult = true;
+			if (!v.getBool("ok", false))
+			{
+				anyFail = true;
+				std::wstring e = util::Utf8ToWide(v.getStr("error"));
+				if (!e.empty()) lastErr = e;
+				continue;
+			}
+			for (const char* key : { "installed", "repaired" })
+			{
+				const JsonValue* arr = v.find(key);
+				if (arr && arr->type == JsonValue::Type::Arr)
+				{
+					for (const auto& it : arr->arr)
+					{
+						if (it.type == JsonValue::Type::Str)
+						{
+							std::wstring n = util::Utf8ToWide(it.str);
+							if (!n.empty()) installed.push_back(n);
+						}
+					}
+				}
+			}
+		}
+		if (code != 0 || anyFail || !sawResult)
+		{
+			r.ok = false;
+			std::wstring msg = lastErr;
+			if (msg.empty()) msg = lastLine.empty() ? util::Format(L"退出码 %lu", (unsigned long)code) : lastLine;
+			r.error = L"Python 依赖安装失败：" + msg;
+			return r;
+		}
+		r.ok = true;
+		if (!installed.empty())
+		{
+			std::wstring list;
+			for (size_t i = 0; i < installed.size() && i < 5; ++i)
+			{
+				if (i) list += L"、";
+				list += installed[i];
+			}
+			if (installed.size() > 5) list += util::Format(L" 等 %d 项", (int)installed.size());
+			r.detail = L"已补装 Python 依赖：" + list;
+		}
+		else
+		{
+			r.detail = L"Python 依赖已齐备（转录 / 钢琴 / 分离 / 歌声合成）";
+		}
+		return r;
+	}
+}
+
+InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir, DepsSource depsSource, const InstallCallbacks& cb)
 {
 	InstallOutcome out;
 	auto stageTitle = [&](const std::wstring& s) { if (cb.onStage) cb.onStage(s); };
@@ -532,7 +793,7 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 			lastT = now;
 			lastB = got;
 			int pct = total ? (int)(got * 100ULL / total) : 0;
-			int permille = total ? (int)(700ULL * got / total) : 0;
+			int permille = total ? (int)(600ULL * got / total) : 0;
 			std::wstring etaText = L"…";
 			if (speed > 1024 && total > got) etaText = util::DurationText((unsigned long long)((double)(total - got) / speed));
 			status(util::Format(L"v%s · %d%% · %s/s · 剩余 %s", rel.version.c_str(), pct,
@@ -551,19 +812,19 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 			// fall back: keep using part file as zip
 			zipPath = partPath;
 		}
-		progress(700);
+		progress(600);
 	}
 
 	// ---- 2) extract ----
 	stageTitle(L"正在解压");
 	status(util::Format(L"解压到 %s", dir.c_str()));
-	progress(700);
+	progress(600);
 	ExtractCallbacks ec;
 	ec.onProgress = [&](int done, int total)
 	{
 		if (total <= 0) return;
 		status(util::Format(L"已解出 %d / %d 个文件", done, total));
-		progress(700 + (int)(260.0 * done / total));
+		progress(600 + (int)(240.0 * done / total));
 	};
 	ec.isCanceled = cb.isCanceled;
 	std::wstring xerr;
@@ -572,7 +833,7 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 		if (xerr == L"已取消") { out.canceled = true; if (createdNew) RemoveDirRecursive(dir); out.error = L"已取消"; return out; }
 		return fail(util::Format(L"解压失败：%s", xerr.c_str()));
 	}
-	progress(960);
+	progress(840);
 
 	// ---- 3) verify ----
 	stageTitle(L"正在校验");
@@ -588,7 +849,22 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 		if (!devSkip && !fv.empty() && !VersionEqual(fv, rel.version))
 			return fail(util::Format(L"版本校验失败：FuFumidi.exe 版本为 %s，与目标版本 %s 不一致", fv.c_str(), rel.version.c_str()));
 	}
-	progress(980);
+	progress(870);
+
+	// ---- 3b) python dependencies ----
+	bool depsSkipped = false;
+	{
+		stageTitle(L"正在配置 Python 依赖");
+		DepsOutcome dr = EnsurePythonDeps(dir, depsSource, status, progress, canceled);
+		if (!dr.ok)
+		{
+			if (dr.error == L"已取消") { out.canceled = true; if (createdNew) RemoveDirRecursive(dir); out.error = L"已取消"; return out; }
+			return fail(dr.error);
+		}
+		depsSkipped = dr.skipped;
+		if (!dr.detail.empty()) status(dr.detail);
+	}
+	progress(950);
 
 	// ---- 4) metadata + desktop shortcut ----
 	std::wstring detailWarning;
@@ -603,7 +879,9 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 		meta += "\"asset\":\"" + util::WideToUtf8(rel.assetName) + "\",";
 		meta += "\"size\":" + std::to_string(rel.assetSize) + ",";
 		meta += "\"installedAt\":\"" + util::WideToUtf8(util::TimeStampIsoUtc()) + "\",";
-		meta += "\"installer\":\"FuInstaller 1.0.0\"";
+		meta += "\"installer\":\"FuInstaller 1.0.0\",";
+		meta += "\"pythonDeps\":\"" + std::string(depsSkipped ? "skipped" : "ok") + "\",";
+		meta += "\"depsSource\":\"" + std::string(depsSource == DepsSource::Global ? "global" : "cn") + "\"";
 		meta += "}\n";
 		WriteTextFileUtf8(dir + L"\\FuInstaller.json", meta);
 

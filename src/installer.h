@@ -4,6 +4,8 @@
 #include <functional>
 
 enum class Source { GitHub = 0, CNB = 1 };
+// Where Python (pip) dependencies come from when the bundled runtime is missing something.
+enum class DepsSource { CN = 0, Global = 1 };
 
 struct ReleaseInfo
 {
@@ -39,7 +41,7 @@ struct InstallOutcome
 bool ResolveLatest(Source src, ReleaseInfo& out, std::wstring& err);
 
 // Downloads (resumable) + extracts + verifies + writes metadata + creates desktop shortcut.
-InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir, const InstallCallbacks& cb);
+InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir, DepsSource depsSource, const InstallCallbacks& cb);
 
 // Dev / test hooks (command line only, see main.cpp)
 void SetDevLocalZip(const std::wstring& path);

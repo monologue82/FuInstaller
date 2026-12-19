@@ -2,7 +2,7 @@
 
 FuFumidi 的便携版安装器 —— 用 **MiaoUI（MiaoUILite）** 写的原生 Windows 小工具，用来取代 NSIS 安装包。
 
-- 只让用户选两样东西：**安装目录**、**下载源（GitHub / CNB）**
+- 只让用户选三样东西：**安装目录**、**下载源（GitHub / CNB）**、**依赖源（国内镜像 / 官方 PyPI）**
 - **不写死版本号**：每次运行自动向远端查询 FuFumidi 最新版本（GitHub `releases/latest` / CNB releases），按资产名后缀 `-win-x64-unpacked.zip` 动态匹配
 - 不下载 NSIS 安装包：直接拉取官方「绿色版全量包」并解压成**独立目录**（自带 Python 运行时、引擎、模型等完整环境）
 - 界面风格参考 **MToolBox**（深灰绿底、圆角卡片、侧栏步骤），带动画：步骤指示条滑动、状态点呼吸、进度条缓动 + 流光、阶段标题淡入上浮、主按钮呼吸
@@ -16,19 +16,19 @@ FuFumidi 的便携版安装器 —— 用 **MiaoUI（MiaoUILite）** 写的原�
 2. **下载**（WinHTTP，可断点续传 `Range`，缓存于 `%LOCALAPPDATA%\FuInstaller\cache`，进度带速度 / 剩余时间）
 3. **解压**（miniz，6 线程按连续区间写入目标目录，支持长路径与 UTF-8 条目名，逐文件 CRC 校验）
 4. **校验**（`FuFumidi.exe`、`resources\app.asar` 存在；PE 文件版本与目标版本一致）
-5. **收尾**（写入 `FuInstaller.json` 版本记录；在桌面创建 `FuFumidi.lnk`；清理缓存 zip）
+5. **配置 Python 依赖**：用装好的内置 Python 运行 `resources\app.asar.unpacked\engine\deps.py install --group all`
+   - 便携包自带完整 site-packages 时只做全组自检（约 20 秒，不需要联网）；缺失/损坏的包会由 deps.py 用 pip 自动补装
+   - 依赖源可选：**国内镜像**（清华 → 阿里云 → PyPI，GitHub 资产走国内加速前缀）或 **官方 PyPI**（pypi.org，GitHub 资产直连）
+   - 不改安装目录里的 `deps.py`，而是复制到 `%TEMP%\FuInstaller\deps_fi_<pid>.py` 并在 `__main__` 前覆盖镜像表（同时传 `FUFUMIDI_DEP_SOURCE` 环境变量）
+6. **收尾**（写入 `FuInstaller.json` 版本记录，含 `pythonDeps` 与 `depsSource`；在桌面创建 `FuFumidi.lnk`；清理缓存 zip）
 
 目标目录规则：目录不存在则新建；已存在且为空可用；已是 FuFumidi 目录则原地覆盖升级（`FuFumidiData` 数据保留）；非空普通目录会被拒绝。
 
 ## CNB 下载源说明
 
-CNB 镜像（`FuFuCloud-mirror/FuFuMIDI`）目前**只上传安装包与更新资产，没有上传 `-win-x64-unpacked.zip`**（仓库脚本注释：绿色版 zip 只放 GitHub，CNB 配额有限）。
+CNB 镜像（`FuFuCloud-mirror/FuFuMIDI`）的 `v7.0.0` release 已补传 `FuFumidi-7.0.0-win-x64-unpacked.zip`，选择 CNB 会直接从国内镜像下载。
 
-因此选择 CNB 时：
-- CNB 若已有该版本便携包 → 直接从 CNB 下载；
-- CNB 缺包 → **自动回退到 GitHub 下载**，并在界面提示「CNB 尚未上传便携包，已自动改用 GitHub 下载」。
-
-如果以后要让 CNB 源真正生效，发布时把 `FuFumidi-<ver>-win-x64-unpacked.zip` 一并上传到 CNB 的对应 release 即可（安装器按同样的资产名规则查找，无需改代码）。
+兜底逻辑仍然保留：如果以后某个版本 CNB 未上传便携包，会自动回退到 GitHub 下载并在界面提示。
 
 ## 构建
 
@@ -50,7 +50,7 @@ bash scripts/build.sh
 ```
 FuInstaller.exe                                       # 正常界面
 FuInstaller.exe --headless --resolve-only [--source cnb]
-FuInstaller.exe --headless --install "D:\FuFumidi" [--source github|cnb]
+FuInstaller.exe --headless --install "D:\FuFumidi" [--source github|cnb] [--deps-source cn|global]
 FuInstaller.exe --local-zip "D:\pkg.zip" --skip-version   # 开发用：用本地包跳过下载/版本校验
 ```
 
@@ -63,7 +63,7 @@ FuInstaller.exe --local-zip "D:\pkg.zip" --skip-version   # 开发用：用本�
 FuInstaller/
 ├─ src/
 │  ├─ main.cpp        MiaoUI 界面、动画循环、事件、CLI/headless 入口
-│  ├─ installer.h/cpp 版本解析、下载→解压→校验→收尾流水线
+│  ├─ installer.h/cpp 版本解析、下载→解压→校验→Python 依赖→收尾流水线
 │  ├─ http.h/cpp      WinHTTP：GET 文本 + 可续传下载（代理自动发现）
 │  ├─ zipx.h/cpp      miniz 多线程解压（长路径/UTF-8/CRC）
 │  ├─ json.h/cpp      极小 JSON 解析器
@@ -79,7 +79,7 @@ FuInstaller/
 
 ## 状态与已知限制
 
-- 界面只保留必需信息：左侧步骤（获取最新版本 / 安装设置 / 下载与解压 / 安装完成）、右侧版本卡片、安装目录 + 下载源、进度与主按钮。
+- 界面只保留必需信息：左侧步骤（获取最新版本 / 安装设置 / 下载与安装 / 安装完成）、右侧版本卡片、安装目录 + 下载源 + 依赖源、进度与主按钮。
 - 安装中关闭窗口不会中止后台解压线程之外的状态清理，可能在目标目录留下半成品；重新运行安装器覆盖即可。
 - 没有取消按钮（需求要求不提供更多选择）。
 - 自动更新自身：未实现（每次运行都会取最新版 FuFumidi）。
