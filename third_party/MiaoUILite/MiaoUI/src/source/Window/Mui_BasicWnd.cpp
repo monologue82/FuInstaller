@@ -284,6 +284,14 @@ namespace Mui::Window
 			m_renderCmd->RunTask([this]
 			{
 				auto rc = GetWindowRect(true);
+				// FuInstaller patch: minimized windows report an empty client rect; resizing
+				// the GDI+ canvas to 0x0 makes CreateCanvas fail and crashes in SetCanvas.
+				// Keep the old canvas until a real (restored) size arrives.
+				if (rc.GetWidth() <= 0 || rc.GetHeight() <= 0)
+				{
+					m_updateCache = true;
+					return;
+				}
 				m_render->Resize(rc.GetWidth(), rc.GetHeight());
 				//更新布局
 				UpdateLayout(nullptr);

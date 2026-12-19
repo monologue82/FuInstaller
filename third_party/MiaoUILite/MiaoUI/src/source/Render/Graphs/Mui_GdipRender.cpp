@@ -73,8 +73,15 @@ namespace Mui::Render
 
 	bool MRender_GDIP::Resize(_m_uint width, _m_uint height)
 	{
-		m_CanvasDef = (MCanvas_GDIP*)CreateCanvas(width, height, 0);
-		m_CanvasTmp = (MCanvas_GDIP*)CreateCanvas(width, height, 0);
+		// FuInstaller patch: never swap in null canvases (0x0 / allocation failure)
+		if (width == 0 || height == 0)
+			return false;
+		MCanvas* def = CreateCanvas(width, height, 0);
+		MCanvas* tmp = CreateCanvas(width, height, 0);
+		if (!def || !tmp)
+			return false;
+		m_CanvasDef = (MCanvas_GDIP*)def;
+		m_CanvasTmp = (MCanvas_GDIP*)tmp;
 		m_Canvas = m_CanvasDef;
 		m_Rgn = new MRgn_GDIP((int)width, (int)height);
 		ResetCanvas();
@@ -275,6 +282,8 @@ namespace Mui::Render
 
 	void MRender_GDIP::SetCanvas(MCanvas* canvas)
 	{
+		if (!canvas)
+			return;
 		m_Canvas = (MCanvas_GDIP*)canvas;
 		m_Graphics = std::make_unique<Graphics>(m_Canvas->m_hdc);
 	}

@@ -23,3 +23,11 @@
 `-include math.h -include cmath -include algorithm -include share.h -fno-access-control`
 （补 `round`/`fabs`/`std::find`/`_SH_DENYNO` 等 MSVC 头文件传递引入的符号，`-fno-access-control` 绕过
 `Mui_RenderDef.cpp` 里 MSVC 允许的私有成员访问）。
+
+## 行为修复补丁（非 GCC 兼容，项目自用）
+
+6. `MiaoUI/src/source/Window/Mui_BasicWnd.cpp`：`M_WND_SIZE` 任务中若客户区宽高 <= 0（最小化时
+   `GetClientRect` 为 0x0）直接返回，不调用 `m_render->Resize(0,0)` —— 否则 GDI+ `CreateCanvas`
+   失败、`SetCanvas(nullptr)` 空指针崩溃（FuInstaller 最小化即退出问题）。
+7. `MiaoUI/src/source/Render/Graphs/Mui_GdipRender.cpp`：`Resize` 拒绝 0 宽高并在画布创建失败时
+   保留旧画布；`SetCanvas` 对空指针防御。
