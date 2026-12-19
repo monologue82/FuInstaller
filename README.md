@@ -31,7 +31,8 @@ FuFumidi 的便携版安装器 —— 用 **MiaoUI（MiaoUILite）** 写的原�
    - GitHub：`GET https://api.github.com/repos/qdTXTbp/FuFumidi/releases/latest`（API 不可用时回退到 `releases/latest` 跳转页）
    - CNB：`GET https://cnb.cool/FuFuCloud-mirror/FuFuMIDI/-/releases?page=1&page_size=100`，取 `is_latest` 的 release
    - 从资产里选以 `-win-x64-unpacked.zip` 结尾的文件；版本号 = `tag_name` 去掉前缀 `v`
-2. **下载**（WinHTTP，**16 线程分段并发**：每段 8 MiB、工作窃取，写入预分配的 `.part`；`range 0-0` 探测总大小与 Range 支持，不支持则回退单流下载。缓存于 `%LOCALAPPDATA%\FuInstaller\cache`，进度带速度 / 剩余时间）
+2. **下载**（WinHTTP，**多线程分段并发**：初始 12 路、成功后逐步回到 16 路，每段 8 MiB、工作窃取，写入预分配的 `.part`；`range 0-0` 探测总大小与 Range 支持，不支持则回退单流下载。缓存于 `%LOCALAPPDATA%\FuInstaller\cache`，进度带速度 / 剩余时间）
+   - **限流自适应**：遇到 `HTTP 429 / 503` 时自动减半并发（最低 2 路）、按 `Retry-After` 全局暂停所有线程再重试（每块最多 14 次尝试，退避 0.8s→15s），状态行提示「服务器限流（HTTP 429），已自动降低并发并等待重试」；探测请求同样带重试
    - 断点续传：完成的分段记录在同名 `.part.state` 里，中断后重开只补未完成分段；旧版单流下载留下的连续 `.part` 前缀也会自动接管（已完整覆盖的分段不重下）
    - 每段失败自动重试 4 次，某个连接慢不会拖住其它段（工作窃取）
 3. **解压**（miniz，6 线程按连续区间写入目标目录，支持长路径与 UTF-8 条目名，逐文件 CRC 校验）

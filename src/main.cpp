@@ -820,7 +820,7 @@ namespace
   <UIControl name="content" frame="0,0,800,572" align="Absolute" alpha="0" bgColor="0,0,0,0">
 
     <UILabel frame="26,40,180,24" text="FuFumidi" font="Microsoft YaHei UI" fontSize="17" fontBold="true" fontColor="232,233,229,255" />
-    <UILabel frame="26,66,180,18" text="便携安装器 v1.0.0" font="Microsoft YaHei UI" fontSize="11" fontColor="140,142,136,255" />
+    <UILabel frame="26,66,180,18" text="便携安装器 v1.0.1" font="Microsoft YaHei UI" fontSize="11" fontColor="140,142,136,255" />
 
     <UIControl name="indicator" frame="22,143,3,18" align="Absolute" bgColor="90,141,250,255" frameRound="1.5" />
     <UILabel name="step0" frame="44,144,180,22" text="获取最新版本" font="Microsoft YaHei UI" fontSize="13" fontColor="138,140,133,255" />

@@ -12,6 +12,8 @@
 #include <chrono>
 #include <vector>
 #include <algorithm>
+#include <mutex>
+#include <atomic>
 
 namespace
 {
@@ -949,6 +951,16 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 		auto lastT = t0;
 		unsigned long long lastB = 0;
 		bool firstCb = true;
+		std::mutex noticeMtx;
+		std::wstring noticeText;
+		std::chrono::steady_clock::time_point noticeUntil{};
+		HttpNoticeFn nf = [&](const std::wstring& msg)
+		{
+			std::lock_guard<std::mutex> lk(noticeMtx);
+			noticeText = msg;
+			noticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+			status(msg);
+		};
 		HttpProgressFn pf = [&](unsigned long long got, unsigned long long total)
 		{
 			auto now = std::chrono::steady_clock::now();
@@ -970,15 +982,23 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 			int permille = total ? (int)(600ULL * got / total) : 0;
 			std::wstring etaText = L"…";
 			if (speed > 1024 && total > got) etaText = util::DurationText((unsigned long long)((double)(total - got) / speed));
-			status(util::Format(L"v%s · %d%% · %s/s · 剩余 %s", rel.version.c_str(), pct,
-				util::SizeText((unsigned long long)speed).c_str(), etaText.c_str()));
+			std::wstring notice;
+			{
+				std::lock_guard<std::mutex> lk(noticeMtx);
+				if (std::chrono::steady_clock::now() < noticeUntil) notice = noticeText;
+			}
+			if (!notice.empty())
+				status(util::Format(L"%s · v%s · %d%%", notice.c_str(), rel.version.c_str(), pct));
+			else
+				status(util::Format(L"v%s · %d%% · %s/s · 剩余 %s", rel.version.c_str(), pct,
+					util::SizeText((unsigned long long)speed).c_str(), etaText.c_str()));
 			progress(permille);
 		};
-		HttpDownloadResult dr = HttpDownloadFile(rel.assetUrl, partPath, pf, cb.isCanceled);
+		HttpDownloadResult dr = HttpDownloadFile(rel.assetUrl, partPath, pf, cb.isCanceled, nf);
 		if (!dr.ok)
 		{
 			if (dr.canceled) { out.canceled = true; if (createdNew) RemoveDirRecursive(dir); out.error = L"已取消"; return out; }
-			return fail(util::Format(L"下载失败：%s", dr.error.c_str()));
+			return fail(L"下载失败：" + (dr.error.empty() ? std::wstring(L"未知网络错误") : dr.error));
 		}
 		DeleteFileW(LongPath(zipPath).c_str());
 		if (!MoveFileExW(LongPath(partPath).c_str(), LongPath(zipPath).c_str(), MOVEFILE_REPLACE_EXISTING))
@@ -1147,7 +1167,7 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 		meta += "\"installedAt\":\"" + util::WideToUtf8(util::TimeStampIsoUtc()) + "\",";
 		if (swapped)
 			meta += "\"previousVersion\":\"" + util::WideToUtf8(existingVersion) + "\",";
-		meta += "\"installer\":\"FuInstaller 1.0.0\",";
+		meta += "\"installer\":\"FuInstaller 1.0.1\",";
 		meta += "\"pythonDeps\":\"" + std::string(depsSkipped ? "skipped" : "ok") + "\",";
 		meta += "\"depsSource\":\"" + std::string(depsSource == DepsSource::Global ? "global" : "cn") + "\"";
 		meta += "}\n";

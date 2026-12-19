@@ -1,6 +1,6 @@
 # FuFumidi 更新流程（FuInstaller 便携版）
 
-> 适用版本：FuInstaller 1.0.0+ · FuFumidi 7.0.0 起
+> 适用版本：FuInstaller 1.0.1+ · FuFumidi 7.0.0 起
 > 对应实现：`src/main.cpp`（界面状态机 / CLI）、`src/installer.cpp`（流水线）、`src/http.cpp`（分段下载）、`src/zipx.cpp`（并发解压）
 > 本文描述的是 **FuInstaller 的「安装 / 升级 / 重装 / 降级」全流程**，以及每一步的失败处理与数据保护规则。
 
@@ -166,8 +166,10 @@
 **分段并发下载**：
 
 1. 探测：`Range: bytes=0-0`，期望 `206` 且 `Content-Range: bytes 0-0/<total>` 解析出总大小。
-2. 分块：`8 MiB` 一块，`16` 个线程**工作窃取**（原子计数器取下一块），每个线程独立 `CreateFileW` 句柄按**绝对偏移**写入 `.part`；读取缓冲 256 KiB。
-3. 分块失败自动重试 4 次（间隔 200ms × 次数）；每块校验返回长度与 `Content-Length` 等于期望值。
+2. 分块：`8 MiB` 一块，最多 `16` 个线程**工作窃取**（原子计数器取下一块），每个线程独立 `CreateFileW` 句柄按**绝对偏移**写入 `.part`；读取缓冲 256 KiB。并发上限初始 12 路，每连续完成 6 块 +1 路回到 16 路。
+3. **限流自适应（HTTP 429 / 503）**：任一 worker 收到 429/503 时，把全局并发上限减半（最低 2 路），并按 `Retry-After`（缺省 429 用 1.5 s、503 用 0.8 s，上限 30 s，加随机抖动）设置全局限流暂停时间，所有 worker 在发新请求前等待到暂停结束；状态行通过 notice 回调显示「服务器限流（HTTP 429），已自动降低并发并等待重试」。
+   普通分块失败最多尝试 14 次（非全局限流时退避 150ms × 次数）；每块校验返回长度与 `Content-Length` 等于期望值；`range 0-0` 探测请求同样对 429/503/5xx 做重试。
+   其它 4xx（403/404 等）不重试；单流兜底下载同样对 429/408/5xx 退避重试最多 8 次。
 4. 不支持 Range（服务器返回 200 且分块数 > 1）→ 删除 `.part` / `.state`，回退旧的**单流下载** `HttpDownloadSingle`（同样支持 `.part` 续传，URL 带 302 跳转时自动跟随）。
 5. **断点续传**：
    - `.state` 格式：`FUFI1\n<total> <chunkSize> <chunkCount>\n<已完成块下标…>\n`（每完成一块就重写一次，先写 `.tmp` 再 `MoveFileExW` 替换）。
@@ -248,7 +250,7 @@
      "size": 975604822,
      "installedAt": "2026-12-19T12:00:00Z",
      "previousVersion": "6.7.16",
-     "installer": "FuInstaller 1.0.0",
+     "installer": "FuInstaller 1.0.1",
      "pythonDeps": "ok",
      "depsSource": "cn"
    }
@@ -271,7 +273,7 @@
 | 新目录已就位，依赖阶段前中断 | 目标目录已是完整新版（含 `FuFumidiData`），`FuInstaller.json` 尚未写入或为旧值；用户重新运行 → 按「升级 / 重新安装」重新走一遍（缓存 zip 可能已删需重下；备份目录由 `SweepStaleUpgradeDirs` 异步删除） |
 | 备份目录后台删除未完成，或上次遗留 `.fuinstaller_new_*` / `.fuinstaller_old_*` | 下次进入升级流程时 `SweepStaleUpgradeDirs` 重新派发 `--rm-dir` 子进程清理 |
 | 全新安装解压中途被关闭 | 全新安装直接解压到目标目录。若此时尚未解出 `FuFumidi.exe`，下次运行会因「目录非空且不是 FuFumidi 安装目录」被拒绝 —— 删除该目录后重试；若已解出 `FuFumidi.exe` 则按升级 / 重装的暂存流程继续 |
-| 下载中断 | `.part` + `.state` 留在 `%LOCALAPPDATA%\FuInstaller\cache`，下次点安装自动续传；若是旧版单流留下的连续前缀也会被接管 |
+| 下载中断 / 被限流 | `.part` + `.state` 留在 `%LOCALAPPDATA%\FuInstaller\cache`，下次点安装自动续传；若是旧版单流留下的连续前缀也会被接管。`HTTP 429` 不再直接判定失败：先减并发 + 按 `Retry-After` 全局限流暂停并重试（状态行会显示提示），只有重试耗尽才报「下载失败：服务器返回 HTTP 429（请求过多被限流），请稍后重试」 |
 | 目标目录内有 FuFumidi 正在运行 | 升级开始前即拒绝：「检测到 FuFumidi 正在运行（FuFumidi.exe），请先完全退出后再更新」 |
 | 依赖安装失败 | 升级：自动回滚到旧版本并在错误后标注；全新安装：删除新建目录后报错 |
 | 回滚也失败 | 报错并给出备份目录绝对路径「（回滚失败，旧版本保留在 …）」，旧版本文件未丢失 |

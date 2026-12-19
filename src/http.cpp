@@ -29,13 +29,22 @@ namespace
 		bool valid() const { return h != nullptr; }
 	};
 
-	HINTERNET OpenSession()
+	HINTERNET OpenSession(bool noProxy = false)
 	{
-		HINTERNET s = WinHttpOpen(L"FuInstaller/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-			WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-		if (!s)
-			s = WinHttpOpen(L"FuInstaller/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+		HINTERNET s = nullptr;
+		if (!noProxy)
+		{
+			s = WinHttpOpen(L"FuInstaller/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
 				WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+			if (!s)
+				s = WinHttpOpen(L"FuInstaller/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+					WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+		}
+		else
+		{
+			s = WinHttpOpen(L"FuInstaller/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY,
+				WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+		}
 		if (s)
 			WinHttpSetTimeouts(s, 15000, 20000, 20000, 45000);
 		return s;
@@ -56,8 +65,6 @@ namespace
 
 	bool OpenUrl(RequestContext& rc, const std::wstring& url, std::wstring& err)
 	{
-		rc.session = OpenSession();
-		if (!rc.session) { err = util::Format(L"初始化网络失败：%s", util::Win32ErrorText(GetLastError()).c_str()); return false; }
 		URL_COMPONENTS uc = {};
 		uc.dwStructSize = sizeof(uc);
 		std::vector<wchar_t> host(512), path(8192);
@@ -73,6 +80,11 @@ namespace
 		std::wstring hostName(uc.lpszHostName, uc.dwHostNameLength);
 		std::wstring urlPath(uc.lpszUrlPath, uc.dwUrlPathLength);
 		if (urlPath.empty()) urlPath = L"/";
+		// Loopback targets (local mirrors / tests) must never go through the system proxy.
+		std::wstring hostLower = util::ToLower(hostName);
+		bool loopback = (hostLower == L"localhost" || hostLower == L"::1" || hostLower.compare(0, 4, L"127.") == 0);
+		rc.session = OpenSession(loopback);
+		if (!rc.session) { err = util::Format(L"初始化网络失败：%s", util::Win32ErrorText(GetLastError()).c_str()); return false; }
 		INTERNET_PORT port = uc.nPort ? uc.nPort : (uc.nScheme == INTERNET_SCHEME_HTTPS ? 443 : 80);
 		rc.conn = WinHttpConnect(rc.session, hostName.c_str(), port, 0);
 		if (!rc.conn) { err = util::Format(L"连接服务器失败：%s", util::Win32ErrorText(GetLastError()).c_str()); return false; }
@@ -104,6 +116,20 @@ namespace
 			cl = _wtoi64(buf);
 		}
 		return cl;
+	}
+
+	// Retry-After header (delta-seconds form). Returns milliseconds clamped to 30 s; 0 if absent.
+	unsigned long QueryRetryAfterMs(HINTERNET req)
+	{
+		wchar_t buf[128] = { 0 };
+		DWORD len = sizeof(buf);
+		if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_CUSTOM, L"Retry-After", buf, &len, WINHTTP_NO_HEADER_INDEX))
+			return 0;
+		wchar_t* end = nullptr;
+		unsigned long sec = wcstoul(buf, &end, 10);
+		if (!end || end == buf) return 0;
+		if (sec > 30) sec = 30;
+		return sec * 1000UL;
 	}
 
 	void SilentRemove(const std::wstring& path)
@@ -170,10 +196,10 @@ HttpTextResult HttpGetText(const std::wstring& url, const std::wstring& acceptHe
 }
 
 static HttpDownloadResult HttpDownloadSingle(const std::wstring& url, const std::wstring& destPath,
-	const HttpProgressFn& progress, const HttpCancelFn& canceled)
+	const HttpProgressFn& progress, const HttpCancelFn& canceled, const HttpNoticeFn& notice)
 {
 	HttpDownloadResult res;
-	for (int attempt = 0; attempt < 2; ++attempt)
+	for (int attempt = 0; attempt < 8; ++attempt)
 	{
 		res = HttpDownloadResult();
 		HANDLE hFile = CreateFileW(destPath.c_str(), GENERIC_WRITE | GENERIC_READ, FILE_SHARE_READ, nullptr,
@@ -227,8 +253,25 @@ static HttpDownloadResult HttpDownloadSingle(const std::wstring& url, const std:
 		}
 		if (status != 200 && status != 206)
 		{
+			unsigned long ra = QueryRetryAfterMs(rc.req);
 			CloseHandle(hFile);
-			res.error = util::Format(L"下载失败：服务器返回 HTTP %d", status);
+			bool retryable = (status == 408 || status == 429 || status == 503 || status >= 500);
+			if (retryable && attempt < 7)
+			{
+				unsigned long delay = ra ? ra : std::min<unsigned long>(15000, 800UL << std::min(attempt, 4));
+				if (notice)
+					notice(status == 429 ? L"服务器限流（HTTP 429），等待后重试…"
+						: util::Format(L"服务器返回 HTTP %d，等待后重试…", status));
+				ULONGLONG until = GetTickCount64() + delay;
+				while (GetTickCount64() < until)
+				{
+					if (canceled && canceled()) { res.canceled = true; res.error = L"已取消"; return res; }
+					Sleep(100);
+				}
+				continue;
+			}
+			res.error = (status == 429) ? std::wstring(L"服务器返回 HTTP 429（请求过多被限流），请稍后重试")
+				: util::Format(L"服务器返回 HTTP %d", status);
 			return res;
 		}
 		LARGE_INTEGER pos;
@@ -289,7 +332,7 @@ static HttpDownloadResult HttpDownloadSingle(const std::wstring& url, const std:
 		res.size = got;
 		return res;
 	}
-	if (res.error.empty()) res.error = L"下载失败";
+	if (res.error.empty()) res.error = L"未知网络错误";
 	return res;
 }
 
@@ -342,7 +385,7 @@ namespace
 	// sidecar so an interrupted run resumes where it stopped (also seeds from a contiguous
 	// prefix left behind by the previous single-stream downloader).
 	HttpDownloadResult HttpDownloadMulti(const std::wstring& url, const std::wstring& destPath,
-		unsigned long long total, const HttpProgressFn& progress, const HttpCancelFn& canceled)
+		unsigned long long total, const HttpProgressFn& progress, const HttpCancelFn& canceled, const HttpNoticeFn& notice)
 	{
 		HttpDownloadResult res;
 		const unsigned long long kChunkSize = 8ULL * 1024 * 1024;
@@ -445,15 +488,53 @@ namespace
 			std::atomic<bool> failed{ false };
 			std::atomic<bool> canceled{ false };
 			std::atomic<bool> rangeUnsupported{ false };
+			// adaptive throttling (HTTP 429 / 503)
+			HttpNoticeFn notice;
+			std::atomic<int> limit{ 12 };                 // current concurrency cap (grows to kThreads)
+			std::atomic<int> activeReqs{ 0 };
+			std::atomic<unsigned long long> pauseUntil{ 0 }; // GetTickCount64() deadline shared by all workers
+			std::atomic<unsigned long long> lastNoticeMs{ 0 };
+			std::atomic<int> okStreak{ 0 };
 			std::mutex mtx;
 			std::vector<unsigned char> done;
 		} sh;
 		sh.url = url; sh.destPath = destPath; sh.statePath = statePath;
+		sh.notice = notice;
 		sh.total = total; sh.chunkSize = kChunkSize; sh.chunkCount = chunkCount;
 		sh.done = done;
 		sh.doneBytes.store(doneBytes);
 
-		auto worker = [&sh]()
+		auto notify = [&sh](const std::wstring& msg)
+		{
+			ULONGLONG now = GetTickCount64();
+			ULONGLONG prev = sh.lastNoticeMs.load();
+			if (now - prev < 1500) return;
+			if (!sh.lastNoticeMs.compare_exchange_strong(prev, now)) return;
+			if (sh.notice) sh.notice(msg);
+		};
+
+		// Waits for the global throttle pause and an adaptive concurrency permit.
+		auto acquirePermit = [&sh]() -> bool
+		{
+			for (;;)
+			{
+				if (sh.failed.load() || sh.canceled.load()) return false;
+				ULONGLONG now = GetTickCount64();
+				ULONGLONG pu = sh.pauseUntil.load();
+				if (pu > now)
+				{
+					ULONGLONG wait = pu - now;
+					Sleep((DWORD)(wait > 100 ? 100 : wait));
+					continue;
+				}
+				int lim = sh.limit.load();
+				int cur = sh.activeReqs.load();
+				if (cur >= lim) { Sleep(25); continue; }
+				if (sh.activeReqs.compare_exchange_weak(cur, cur + 1)) return true;
+			}
+		};
+
+		auto worker = [&]()
 		{
 			for (;;)
 			{
@@ -469,16 +550,25 @@ namespace
 				if (end >= sh.total) end = sh.total - 1;
 				const unsigned long long expected = end - start + 1;
 				bool chunkOk = false;
-				for (int attempt = 0; attempt < 4 && !chunkOk; ++attempt)
+				bool abortChunk = false;
+				for (int attempt = 0; attempt < 14 && !chunkOk && !abortChunk; ++attempt)
 				{
 					if (sh.failed.load() || sh.canceled.load()) break;
-					if (attempt > 0) Sleep(200 * attempt);
+					if (attempt > 0 && sh.pauseUntil.load() == 0) Sleep(150 * attempt);
+					if (!acquirePermit()) break;
+					struct PermitGuard
+					{
+						std::atomic<int>* a;
+						~PermitGuard() { a->fetch_sub(1); }
+					} permit{ &sh.activeReqs };
+					(void)permit;
+
 					RequestContext rc;
 					std::wstring oerr;
 					if (!OpenUrl(rc, sh.url, oerr))
 					{
 						std::lock_guard<std::mutex> lk(sh.mtx);
-						if (sh.err.empty()) sh.err = oerr;
+						sh.err = oerr;
 						continue;
 					}
 					std::wstring headers = util::Format(L"Accept: */*\r\nRange: bytes=%llu-%llu\r\n", start, end);
@@ -487,7 +577,7 @@ namespace
 					{
 						DWORD e = GetLastError();
 						std::lock_guard<std::mutex> lk(sh.mtx);
-						if (sh.err.empty()) sh.err = HttpErrorText(e);
+						sh.err = HttpErrorText(e);
 						continue;
 					}
 					int status = 0;
@@ -500,15 +590,44 @@ namespace
 					}
 					if (status != 206 && !(status == 200 && sh.chunkCount == 1))
 					{
-						std::lock_guard<std::mutex> lk(sh.mtx);
-						if (sh.err.empty()) sh.err = util::Format(L"下载失败：服务器返回 HTTP %d", status);
+						unsigned long ra = QueryRetryAfterMs(rc.req);
+						if (status == 429 || status == 503)
+						{
+							// Back off globally: halve concurrency (down to 2) and pause every worker for
+							// Retry-After (or a short default) so the burst truly stops instead of retrying
+							// into the rate limiter.
+							int lim = sh.limit.load();
+							int target = std::max(2, lim / 2);
+							while (target < lim && !sh.limit.compare_exchange_weak(lim, target)) {}
+							unsigned long delay = ra ? ra : (status == 429 ? 1500UL : 800UL);
+							if (delay > 30000) delay = 30000;
+							delay += (unsigned long)(GetTickCount64() % 300);
+							ULONGLONG until = GetTickCount64() + delay;
+							ULONGLONG prev = sh.pauseUntil.load();
+							while (until > prev && !sh.pauseUntil.compare_exchange_weak(prev, until)) {}
+							{
+								std::lock_guard<std::mutex> lk(sh.mtx);
+								if (status == 429)
+									sh.err = L"服务器返回 HTTP 429（请求过多被限流），请稍后重试";
+								else
+									sh.err = util::Format(L"服务器返回 HTTP %d，请稍后重试", status);
+							}
+							notify(status == 429 ? L"服务器限流（HTTP 429），已自动降低并发并等待重试"
+								: L"服务器繁忙（HTTP 503），等待后重试");
+							continue;
+						}
+						{
+							std::lock_guard<std::mutex> lk(sh.mtx);
+							sh.err = util::Format(L"服务器返回 HTTP %d", status);
+						}
+						if ((status >= 400 && status < 500) || attempt >= 4) abortChunk = true;
 						continue;
 					}
 					unsigned long long clen = QueryContentLength(rc.req);
 					if (clen && clen != expected)
 					{
 						std::lock_guard<std::mutex> lk(sh.mtx);
-						if (sh.err.empty()) sh.err = L"服务器返回的分段长度不一致";
+						sh.err = L"服务器返回的分段长度不一致";
 						continue;
 					}
 					HANDLE hw = CreateFileW(sh.destPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -516,7 +635,7 @@ namespace
 					if (hw == INVALID_HANDLE_VALUE)
 					{
 						std::lock_guard<std::mutex> lk(sh.mtx);
-						if (sh.err.empty()) sh.err = util::Format(L"无法写入缓存文件：%s", util::Win32ErrorText(GetLastError()).c_str());
+						sh.err = util::Format(L"无法写入缓存文件：%s", util::Win32ErrorText(GetLastError()).c_str());
 						sh.failed.store(true);
 						break;
 					}
@@ -535,16 +654,22 @@ namespace
 						{
 							DWORD e = GetLastError();
 							std::lock_guard<std::mutex> lk(sh.mtx);
-							if (sh.err.empty()) sh.err = HttpErrorText(e);
+							sh.err = HttpErrorText(e);
 							ioOk = false;
 							break;
 						}
-						if (rd == 0) { ioOk = false; break; }
+						if (rd == 0)
+						{
+							std::lock_guard<std::mutex> lk(sh.mtx);
+							sh.err = L"连接中断（分段数据不完整）";
+							ioOk = false;
+							break;
+						}
 						DWORD wr = 0;
 						if (!WriteFile(hw, buf.data(), rd, &wr, nullptr) || wr != rd)
 						{
 							std::lock_guard<std::mutex> lk(sh.mtx);
-							if (sh.err.empty()) sh.err = util::Format(L"写入缓存文件失败：%s", util::Win32ErrorText(GetLastError()).c_str());
+							sh.err = util::Format(L"写入缓存文件失败：%s", util::Win32ErrorText(GetLastError()).c_str());
 							ioOk = false;
 							sh.failed.store(true);
 							break;
@@ -558,9 +683,18 @@ namespace
 						chunkOk = true;
 						sh.doneBytes.fetch_add(expected);
 						sh.inflight.fetch_sub(got);
-						std::lock_guard<std::mutex> lk(sh.mtx);
-						sh.done[(size_t)ci] = 1;
-						SaveDownloadState(sh.statePath, sh.total, sh.chunkSize, sh.done);
+						{
+							std::lock_guard<std::mutex> lk(sh.mtx);
+							sh.done[(size_t)ci] = 1;
+							SaveDownloadState(sh.statePath, sh.total, sh.chunkSize, sh.done);
+						}
+						// gradually restore concurrency after sustained success
+						if (sh.okStreak.fetch_add(1) + 1 >= 6)
+						{
+							sh.okStreak.store(0);
+							int lim = sh.limit.load();
+							if (lim < kThreads) sh.limit.compare_exchange_strong(lim, lim + 1);
+						}
 					}
 					else
 					{
@@ -569,11 +703,11 @@ namespace
 				}
 				if (!chunkOk)
 				{
-					if (!sh.canceled.load())
+					if (!sh.canceled.load() && !sh.rangeUnsupported.load())
 					{
 						sh.failed.store(true);
 						std::lock_guard<std::mutex> lk(sh.mtx);
-						if (sh.err.empty()) sh.err = L"下载失败（分段重试后仍失败）";
+						if (sh.err.empty()) sh.err = L"分段重试后仍失败";
 					}
 					break;
 				}
@@ -586,7 +720,10 @@ namespace
 		std::vector<std::thread> threads;
 		threads.reserve((size_t)nThreads);
 		for (int i = 0; i < nThreads; ++i)
+		{
 			threads.emplace_back(worker);
+			if (i + 1 < nThreads) Sleep(20); // stagger connections a little to avoid a burst
+		}
 
 		auto lastReport = std::chrono::steady_clock::now();
 		unsigned long long lastGot = 0;
@@ -641,31 +778,50 @@ namespace
 }
 
 HttpDownloadResult HttpDownloadFile(const std::wstring& url, const std::wstring& destPath,
-	const HttpProgressFn& progress, const HttpCancelFn& canceled)
+	const HttpProgressFn& progress, const HttpCancelFn& canceled, const HttpNoticeFn& notice)
 {
 	// Probe Range support + total size, then use the segmented downloader when possible.
 	unsigned long long total = 0;
 	bool rangeOk = false;
+	for (int attempt = 0; attempt < 5 && !rangeOk; ++attempt)
 	{
 		RequestContext rc;
 		std::wstring err;
-		if (OpenUrl(rc, url, err))
+		if (!OpenUrl(rc, url, err))
 		{
-			std::wstring headers = L"Accept: */*\r\nRange: bytes=0-0\r\n";
-			if (WinHttpSendRequest(rc.req, headers.c_str(), (DWORD)headers.size(), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-				WinHttpReceiveResponse(rc.req, nullptr))
-			{
-				int status = 0;
-				QueryStatus(rc.req, status);
-				if (status == 206 && ParseContentRangeTotal(rc.req, total))
-					rangeOk = true;
-			}
+			if (attempt < 4) Sleep(300 * (attempt + 1));
+			continue;
 		}
+		std::wstring headers = L"Accept: */*\r\nRange: bytes=0-0\r\n";
+		if (!WinHttpSendRequest(rc.req, headers.c_str(), (DWORD)headers.size(), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+			!WinHttpReceiveResponse(rc.req, nullptr))
+		{
+			if (attempt < 4) Sleep(300 * (attempt + 1));
+			continue;
+		}
+		int status = 0;
+		QueryStatus(rc.req, status);
+		if (status == 206 && ParseContentRangeTotal(rc.req, total))
+		{
+			rangeOk = true;
+			break;
+		}
+		if (status == 429 || status == 503 || status == 408 || status >= 500)
+		{
+			unsigned long ra = QueryRetryAfterMs(rc.req);
+			unsigned long delay = ra ? ra : (status == 429 ? 1500UL : 800UL);
+			if (notice)
+				notice(status == 429 ? L"服务器限流（HTTP 429），等待后重试…"
+					: util::Format(L"服务器返回 HTTP %d，等待后重试…", status));
+			Sleep(delay);
+			continue;
+		}
+		break;
 	}
 	if (rangeOk && total > 0)
 	{
-		HttpDownloadResult mr = HttpDownloadMulti(url, destPath, total, progress, canceled);
+		HttpDownloadResult mr = HttpDownloadMulti(url, destPath, total, progress, canceled, notice);
 		if (!mr.fallback) return mr;
 	}
-	return HttpDownloadSingle(url, destPath, progress, canceled);
+	return HttpDownloadSingle(url, destPath, progress, canceled, notice);
 }

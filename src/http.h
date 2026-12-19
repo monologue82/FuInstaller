@@ -6,6 +6,7 @@
 
 using HttpProgressFn = std::function<void(unsigned long long got, unsigned long long total)>;
 using HttpCancelFn = std::function<bool()>;
+using HttpNoticeFn = std::function<void(const std::wstring& msg)>; // transient progress notices (throttling / retries)
 
 struct HttpTextResult
 {
@@ -26,5 +27,5 @@ struct HttpDownloadResult
 
 HttpTextResult HttpGetText(const std::wstring& url, const std::wstring& acceptHeader, int timeoutMs = 20000);
 HttpDownloadResult HttpDownloadFile(const std::wstring& url, const std::wstring& destPath,
-	const HttpProgressFn& progress, const HttpCancelFn& canceled);
+	const HttpProgressFn& progress, const HttpCancelFn& canceled, const HttpNoticeFn& notice = {});
 std::wstring HttpErrorText(DWORD err);
