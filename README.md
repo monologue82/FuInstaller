@@ -18,11 +18,22 @@ FuFumidi 的便携版安装器 —— 用 **MiaoUI（MiaoUILite）** 写的原�
    - 每段失败自动重试 4 次，某个连接慢不会拖住其它段（工作窃取）
 3. **解压**（miniz，6 线程按连续区间写入目标目录，支持长路径与 UTF-8 条目名，逐文件 CRC 校验）
 4. **校验**（`FuFumidi.exe`、`resources\app.asar` 存在；PE 文件版本与目标版本一致）
+   - 若目标目录已有 FuFumidi：解压与校验在兄弟临时目录 `<目录>.fuinstaller_new_<pid>` 里完成，旧版本全程不动
+   - 校验通过后交换目录：旧目录 → `<目录>.fuinstaller_old_<pid>`，临时目录 → 目标目录，再把旧目录里的 `FuFumidiData` 整体迁到新目录；任何一步失败自动回滚
 5. **配置 Python 依赖**：用装好的内置 Python 运行 `resources\app.asar.unpacked\engine\deps.py install --group all`
    - 便携包自带完整 site-packages 时只做全组自检（约 20 秒，不需要联网）；缺失/损坏的包会由 deps.py 用 pip 自动补装
    - 依赖源可选：**国内镜像**（清华 → 阿里云 → PyPI，GitHub 资产走国内加速前缀）或 **官方 PyPI**（pypi.org，GitHub 资产直连）
    - 不改安装目录里的 `deps.py`，而是复制到 `%TEMP%\FuInstaller\deps_fi_<pid>.py` 并在 `__main__` 前覆盖镜像表（同时传 `FUFUMIDI_DEP_SOURCE` 环境变量）
-6. **收尾**（写入 `FuInstaller.json` 版本记录，含 `pythonDeps` 与 `depsSource`；在桌面创建 `FuFumidi.lnk`；清理缓存 zip）
+6. **收尾**（写入 `FuInstaller.json` 版本记录，含 `pythonDeps`、`depsSource`，升级时还有 `previousVersion`；在桌面创建 `FuFumidi.lnk`；清理缓存 zip；升级时异步删除旧版本备份目录）
+
+## 更新 / 升级已有安装
+
+- 选定目录下已有 `FuFumidi.exe` 时自动按升级处理：
+  - 界面提示当前版本与目标版本（`检测到 v6.7.16，将升级到 v7.0.0 · 保留 FuFumidiData，旧版本文件自动清理`），主按钮相应变为 **升 级 / 重新安装 / 降 级**
+  - 旧版所有程序文件（`resources/`、旧引擎、旧 site-packages 等）整体替换，不留残余；只有 `FuFumidiData` 被原样迁移保留
+  - 升级前检查目标目录内是否有正在运行的进程（`FuFumidi.exe`、内置 `python.exe` 等），有则拒绝并提示先退出
+  - 新版本依赖安装失败会自动回滚到旧版本
+  - 旧版本备份由独立子进程 `FuInstaller.exe --rm-dir <目录>` 在后台删除（5 万个小文件实测需数分钟，不影响新版本使用；安装器关闭后子进程仍继续删）；若上次升级在两次改名之间异常中断，下次运行会自动把旧目录恢复回来，未删完的 `.fuinstaller_new_*` / `.fuinstaller_old_*` 也会被清扫
 
 目标目录规则：目录不存在则新建；已存在且为空可用；已是 FuFumidi 目录则原地覆盖升级（`FuFumidiData` 数据保留）；非空普通目录会被拒绝。
 

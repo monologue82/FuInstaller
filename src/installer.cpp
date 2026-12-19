@@ -8,6 +8,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <objbase.h>
+#include <tlhelp32.h>
 #include <chrono>
 #include <vector>
 #include <algorithm>
@@ -274,6 +275,143 @@ bool DirLooksOccupied(const std::wstring& dir)
 	return !empty;
 }
 
+namespace
+{
+	bool ProcessRunningInDir(const std::wstring& dir, std::wstring& procName)
+	{
+		std::wstring prefix = dir;
+		if (!prefix.empty() && prefix.back() != L'\\') prefix += L'\\';
+		HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+		if (snap == INVALID_HANDLE_VALUE) return false;
+		PROCESSENTRY32W pe = {};
+		pe.dwSize = sizeof(pe);
+		DWORD self = GetCurrentProcessId();
+		bool found = false;
+		if (Process32FirstW(snap, &pe))
+		{
+			do
+			{
+				if (pe.th32ProcessID == self || pe.th32ProcessID == 0) continue;
+				HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+				if (!hp) continue;
+				wchar_t path[MAX_PATH * 4] = { 0 };
+				DWORD sz = _countof(path);
+				bool hit = false;
+				if (QueryFullProcessImageNameW(hp, 0, path, &sz) && sz > prefix.size())
+				{
+					if (_wcsnicmp(path, prefix.c_str(), prefix.size()) == 0)
+					{
+						hit = true;
+						procName = pe.szExeFile;
+					}
+				}
+				CloseHandle(hp);
+				if (hit) { found = true; break; }
+			} while (Process32NextW(snap, &pe));
+		}
+		CloseHandle(snap);
+		return found;
+	}
+
+	// Runs "<this exe> --rm-dir <dir>" detached so big old trees are deleted after the UI is free.
+	void SpawnRmDirAsync(const std::wstring& dir)
+	{
+		if (dir.empty()) return;
+		wchar_t exe[MAX_PATH * 4] = { 0 };
+		DWORD n = GetModuleFileNameW(nullptr, exe, _countof(exe));
+		if (!n) return;
+		std::wstring cmd = L"\"" + std::wstring(exe, n) + L"\" --rm-dir \"" + dir + L"\"";
+		STARTUPINFOW si = {};
+		si.cb = sizeof(si);
+		si.dwFlags = STARTF_USESHOWWINDOW;
+		si.wShowWindow = SW_HIDE;
+		PROCESS_INFORMATION pi = {};
+		if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+		{
+			CloseHandle(pi.hThread);
+			CloseHandle(pi.hProcess);
+		}
+	}
+
+	void ListSiblingDirs(const std::wstring& dir, const std::wstring& suffixPrefix, std::vector<std::wstring>& out)
+	{
+		size_t slash = dir.rfind(L'\\');
+		if (slash == std::wstring::npos) return;
+		std::wstring parent = dir.substr(0, slash);
+		std::wstring base = dir.substr(slash + 1);
+		if (base.empty()) return;
+		std::wstring pattern = parent + L"\\" + base + suffixPrefix + L"*";
+		WIN32_FIND_DATAW fd;
+		HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+		if (h == INVALID_HANDLE_VALUE) return;
+		do
+		{
+			if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+			if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+			out.push_back(parent + L"\\" + fd.cFileName);
+		} while (FindNextFileW(h, &fd));
+		FindClose(h);
+	}
+
+	// Remove leftover "<dir>.fuinstaller_new_*" / ".fuinstaller_old_*" trees in the background.
+	void SweepStaleUpgradeDirs(const std::wstring& dir)
+	{
+		std::vector<std::wstring> junk;
+		ListSiblingDirs(dir, L".fuinstaller_new_", junk);
+		ListSiblingDirs(dir, L".fuinstaller_old_", junk);
+		for (auto& j : junk) SpawnRmDirAsync(j);
+	}
+
+	// If the previous upgrade died between the two directory renames, put the old tree back.
+	bool RecoverInterruptedUpgrade(const std::wstring& dir)
+	{
+		if (FileExists(dir + L"\\FuFumidi.exe")) return false;
+		std::vector<std::wstring> backups;
+		ListSiblingDirs(dir, L".fuinstaller_old_", backups);
+		std::wstring best;
+		unsigned long long bestTime = 0;
+		for (auto& b : backups)
+		{
+			if (!FileExists(b + L"\\FuFumidi.exe")) continue;
+			WIN32_FILE_ATTRIBUTE_DATA fad = {};
+			if (GetFileAttributesExW(b.c_str(), GetFileExInfoStandard, &fad))
+			{
+				unsigned long long t = ((unsigned long long)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
+				if (best.empty() || t > bestTime) { best = b; bestTime = t; }
+			}
+		}
+		if (best.empty()) return false;
+		if (DirExists(dir))
+		{
+			std::wstring junk = dir + L".fuinstaller_new_" + std::to_wstring((unsigned long)GetCurrentProcessId());
+			if (MoveFileExW(LongPath(dir).c_str(), LongPath(junk).c_str(), 0))
+				SpawnRmDirAsync(junk);
+			else
+				return false;
+		}
+		if (!MoveFileExW(LongPath(best).c_str(), LongPath(dir).c_str(), 0)) return false;
+		for (auto& b : backups) if (b != best) SpawnRmDirAsync(b);
+		return true;
+	}
+}
+
+int CompareVersions(const std::wstring& a, const std::wstring& b)
+{
+	auto va = ParseVersion(a), vb = ParseVersion(b);
+	size_t n = std::max(va.size(), vb.size());
+	for (size_t i = 0; i < n; ++i)
+	{
+		int x = i < va.size() ? va[i] : 0, y = i < vb.size() ? vb[i] : 0;
+		if (x != y) return x < y ? -1 : 1;
+	}
+	return 0;
+}
+
+void RemoveDirTree(const std::wstring& dir)
+{
+	RemoveDirRecursive(dir);
+}
+
 std::wstring InstalledVersionIn(const std::wstring& dir)
 {
 	if (dir.empty()) return {};
@@ -281,10 +419,11 @@ std::wstring InstalledVersionIn(const std::wstring& dir)
 	if (!FileExists(exe)) return {};
 	std::wstring v = FileVersionOf(exe);
 	auto parts = ParseVersion(v);
-	while (!parts.empty() && parts.back() == 0) parts.pop_back();
 	if (parts.empty()) return {};
+	while (parts.size() < 3) parts.push_back(0);
+	// PE versions are major.minor.build.revision -> display major.minor.build (e.g. 7.0.0)
 	std::wstring out;
-	for (size_t i = 0; i < parts.size(); ++i) { if (i) out += L"."; out += std::to_wstring(parts[i]); }
+	for (size_t i = 0; i < 3; ++i) { if (i) out += L"."; out += std::to_wstring(parts[i]); }
 	return out;
 }
 
@@ -705,10 +844,26 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 	if (dir.empty()) { out.error = L"请填写安装目录"; return out; }
 	if (dir.size() <= 3) { out.error = L"不能直接安装到磁盘根目录，请新建一个独立目录"; return out; }
 
+	// If a previous upgrade was interrupted right between the two renames, put the old tree back.
+	RecoverInterruptedUpgrade(dir);
+
 	bool dirExists = DirExists(dir);
+	bool existingInstall = FileExists(dir + L"\\FuFumidi.exe");
+	std::wstring existingVersion;
+	if (existingInstall)
+	{
+		existingVersion = InstalledVersionIn(dir);
+		std::wstring running;
+		if (ProcessRunningInDir(dir, running))
+		{
+			out.error = util::Format(L"检测到 FuFumidi 正在运行（%s），请先完全退出后再更新", running.c_str());
+			return out;
+		}
+		SweepStaleUpgradeDirs(dir);
+	}
 	if (dirExists)
 	{
-		if (!FileExists(dir + L"\\FuFumidi.exe") && DirLooksOccupied(dir))
+		if (!existingInstall && DirLooksOccupied(dir))
 		{
 			out.error = L"目标目录已存在且不是 FuFumidi 安装目录，请选择一个新目录";
 			return out;
@@ -730,8 +885,24 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 		}
 		createdNew = true;
 	}
+	const DWORD selfPid = GetCurrentProcessId();
+	// Upgrades extract into a sibling staging tree first; the old install stays untouched until
+	// the new tree is fully extracted and verified.
+	std::wstring stagingDir;
+	std::wstring extractDir = dir;
+	if (existingInstall)
+	{
+		stagingDir = dir + L".fuinstaller_new_" + std::to_wstring((unsigned long)selfPid);
+		extractDir = stagingDir;
+		if (!EnsureDirRecursive(stagingDir))
+		{
+			out.error = util::Format(L"无法创建更新临时目录：%s", util::Win32ErrorText(GetLastError()).c_str());
+			return out;
+		}
+	}
 	auto fail = [&](const std::wstring& e) -> InstallOutcome
 	{
+		if (!stagingDir.empty()) RemoveDirRecursive(stagingDir);
 		if (createdNew) RemoveDirRecursive(dir);
 		out.ok = false;
 		out.error = e;
@@ -831,7 +1002,7 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 	};
 	ec.isCanceled = cb.isCanceled;
 	std::wstring xerr;
-	if (!ExtractZipToDir(zipPath, dir, ec, xerr))
+	if (!ExtractZipToDir(zipPath, extractDir, ec, xerr))
 	{
 		if (xerr == L"已取消") { out.canceled = true; if (createdNew) RemoveDirRecursive(dir); out.error = L"已取消"; return out; }
 		return fail(util::Format(L"解压失败：%s", xerr.c_str()));
@@ -842,8 +1013,8 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 	stageTitle(L"正在校验");
 	status(L"校验 FuFumidi.exe 与 resources\\app.asar");
 	{
-		std::wstring exe = dir + L"\\FuFumidi.exe";
-		std::wstring asar = dir + L"\\resources\\app.asar";
+		std::wstring exe = extractDir + L"\\FuFumidi.exe";
+		std::wstring asar = extractDir + L"\\resources\\app.asar";
 		if (!FileExists(exe)) return fail(L"安装校验失败：缺少 FuFumidi.exe");
 		if (!FileExists(asar)) return fail(L"安装校验失败：缺少 resources\\app.asar");
 		std::wstring fv = FileVersionOf(exe);
@@ -854,6 +1025,80 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 	}
 	progress(870);
 
+	// ---- 3c) upgrade swap: old dir -> backup, staging -> dir, FuFumidiData -> new dir ----
+	bool swapped = false;
+	bool dataMoved = false;
+	std::wstring backupDir;
+	if (existingInstall)
+	{
+		stageTitle(L"正在更新");
+		status(existingVersion.empty() ? L"替换程序文件（保留 FuFumidiData）…"
+			: util::Format(L"替换程序文件：v%s → v%s（保留 FuFumidiData）…", existingVersion.c_str(), rel.version.c_str()));
+		backupDir = dir + L".fuinstaller_old_" + std::to_wstring((unsigned long)selfPid);
+		if (!MoveFileExW(LongPath(dir).c_str(), LongPath(backupDir).c_str(), 0))
+		{
+			DWORD e = GetLastError();
+			return fail(util::Format(L"无法替换旧版本目录（可能被杀毒软件/资源管理器占用）：%s", util::Win32ErrorText(e).c_str()));
+		}
+		if (!MoveFileExW(LongPath(extractDir).c_str(), LongPath(dir).c_str(), 0))
+		{
+			DWORD e = GetLastError();
+			MoveFileExW(LongPath(backupDir).c_str(), LongPath(dir).c_str(), 0);
+			out.ok = false;
+			out.error = util::Format(L"无法启用新版本目录：%s", util::Win32ErrorText(e).c_str());
+			RemoveDirRecursive(stagingDir);
+			return out;
+		}
+		swapped = true;
+		std::wstring dataSrc = backupDir + L"\\FuFumidiData";
+		if (DirExists(dataSrc))
+		{
+			std::wstring dataDst = dir + L"\\FuFumidiData";
+			if (DirExists(dataDst)) RemoveDirRecursive(dataDst);
+			if (MoveFileExW(LongPath(dataSrc).c_str(), LongPath(dataDst).c_str(), 0))
+			{
+				dataMoved = true;
+			}
+			else
+			{
+				DWORD e = GetLastError();
+				std::wstring junk = dir + L".fuinstaller_new_" + std::to_wstring((unsigned long)selfPid) + L"_rb";
+				if (MoveFileExW(LongPath(dir).c_str(), LongPath(junk).c_str(), 0) &&
+					MoveFileExW(LongPath(backupDir).c_str(), LongPath(dir).c_str(), 0))
+					SpawnRmDirAsync(junk);
+				out.ok = false;
+				out.error = util::Format(L"迁移 FuFumidiData 失败（已回滚到旧版本）：%s", util::Win32ErrorText(e).c_str());
+				return out;
+			}
+		}
+	}
+	auto rollbackSwap = [&]() -> bool
+	{
+		if (!swapped) return true;
+		if (dataMoved)
+		{
+			std::wstring dataNow = dir + L"\\FuFumidiData";
+			std::wstring dataBack = backupDir + L"\\FuFumidiData";
+			if (DirExists(dataNow))
+			{
+				if (DirExists(dataBack)) RemoveDirRecursive(dataBack);
+				if (!MoveFileExW(LongPath(dataNow).c_str(), LongPath(dataBack).c_str(), 0))
+					return false;
+			}
+			dataMoved = false;
+		}
+		std::wstring junk = dir + L".fuinstaller_new_" + std::to_wstring((unsigned long)selfPid) + L"_rb";
+		if (!MoveFileExW(LongPath(dir).c_str(), LongPath(junk).c_str(), 0)) return false;
+		if (!MoveFileExW(LongPath(backupDir).c_str(), LongPath(dir).c_str(), 0))
+		{
+			MoveFileExW(LongPath(junk).c_str(), LongPath(dir).c_str(), 0);
+			return false;
+		}
+		SpawnRmDirAsync(junk);
+		swapped = false;
+		return true;
+	};
+
 	// ---- 3b) python dependencies ----
 	bool depsSkipped = false;
 	{
@@ -861,8 +1106,26 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 		DepsOutcome dr = EnsurePythonDeps(dir, depsSource, status, progress, canceled);
 		if (!dr.ok)
 		{
-			if (dr.error == L"已取消") { out.canceled = true; if (createdNew) RemoveDirRecursive(dir); out.error = L"已取消"; return out; }
-			return fail(dr.error);
+			if (dr.error == L"已取消")
+			{
+				rollbackSwap();
+				if (!stagingDir.empty()) RemoveDirRecursive(stagingDir);
+				if (createdNew) RemoveDirRecursive(dir);
+				out.canceled = true;
+				out.error = L"已取消";
+				return out;
+			}
+			std::wstring err = dr.error;
+			if (swapped)
+			{
+				if (rollbackSwap()) err += L"（已回滚到旧版本）";
+				else err += util::Format(L"（回滚失败，旧版本保留在 %s）", backupDir.c_str());
+			}
+			else if (!stagingDir.empty()) RemoveDirRecursive(stagingDir);
+			else if (createdNew) RemoveDirRecursive(dir);
+			out.ok = false;
+			out.error = err;
+			return out;
 		}
 		depsSkipped = dr.skipped;
 		if (!dr.detail.empty()) status(dr.detail);
@@ -882,6 +1145,8 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 		meta += "\"asset\":\"" + util::WideToUtf8(rel.assetName) + "\",";
 		meta += "\"size\":" + std::to_string(rel.assetSize) + ",";
 		meta += "\"installedAt\":\"" + util::WideToUtf8(util::TimeStampIsoUtc()) + "\",";
+		if (swapped)
+			meta += "\"previousVersion\":\"" + util::WideToUtf8(existingVersion) + "\",";
 		meta += "\"installer\":\"FuInstaller 1.0.0\",";
 		meta += "\"pythonDeps\":\"" + std::string(depsSkipped ? "skipped" : "ok") + "\",";
 		meta += "\"depsSource\":\"" + std::string(depsSource == DepsSource::Global ? "global" : "cn") + "\"";
@@ -901,10 +1166,13 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 			DeleteFileW(LongPath(partPath).c_str());
 			DeleteFileW(LongPath(partPath + L".state").c_str());
 		}
+		if (swapped) SpawnRmDirAsync(backupDir);
 	}
 	if (!detailWarning.empty()) status(detailWarning);
 	progress(1000);
 	out.ok = true;
 	out.installDir = dir;
+	out.upgraded = swapped;
+	if (swapped) out.previousVersion = existingVersion;
 	return out;
 }

@@ -39,6 +39,7 @@ namespace
 		ReleaseInfo release;
 		Source source = Source::GitHub;
 		DepsSource depsSource = DepsSource::CN;
+		std::wstring installedVersion; // version detected in the chosen install dir (empty = fresh install)
 		std::wstring lastInstallDir;
 		std::wstring note;
 	} g_sh;
@@ -52,6 +53,7 @@ namespace
 		int progressTarget = 0;
 		Source source = Source::GitHub;
 		DepsSource depsSource = DepsSource::CN;
+		std::wstring installedVersion;
 		std::wstring lastInstallDir;
 		std::wstring note;
 	};
@@ -73,6 +75,7 @@ namespace
 		s.progressTarget = g_sh.progressTarget;
 		s.source = g_sh.source;
 		s.depsSource = g_sh.depsSource;
+		s.installedVersion = g_sh.installedVersion;
 		s.lastInstallDir = g_sh.lastInstallDir;
 		s.note = g_sh.note;
 		return s;
@@ -223,17 +226,28 @@ namespace
 		if (!g_dirEdit || !g_uiReady) return;
 		Snapshot s = TakeSnapshot();
 		std::wstring dir = NormalizeInstallPath(g_dirText);
+		std::wstring existing = InstalledVersionIn(dir);
 		std::wstring hint;
 		if (s.stage == Stage::Ready)
 		{
-			std::wstring existing = InstalledVersionIn(dir);
 			if (!existing.empty())
-				hint = L"检测到已有 FuFumidi v" + existing + L"，将原地覆盖升级（FuFumidiData 数据保留）";
+			{
+				int cmp = (!s.version.empty()) ? CompareVersions(existing, s.version) : -1;
+				if (s.version.empty())
+					hint = L"检测到已有 FuFumidi v" + existing + L"，将原地更新（保留 FuFumidiData）";
+				else if (cmp < 0)
+					hint = L"检测到 v" + existing + L"，将升级到 v" + s.version + L" · 保留 FuFumidiData，旧版本文件自动清理";
+				else if (cmp == 0)
+					hint = L"已安装 v" + existing + L"（与最新版相同），将重新安装并保留 FuFumidiData";
+				else
+					hint = L"已安装 v" + existing + L"（高于远端 v" + s.version + L"），将降级为 v" + s.version + L"（保留 FuFumidiData）";
+			}
 			else
 				hint = L"将新建独立目录，解压完整环境并安装 Python 依赖";
 			if (!s.note.empty()) hint = s.note + L" · " + hint;
 		}
 		std::lock_guard<std::mutex> lk(g_sh.mtx);
+		g_sh.installedVersion = existing;
 		if (g_sh.stage == Stage::Ready && !g_sh.detailError)
 			g_sh.detail = hint;
 	}
@@ -310,7 +324,7 @@ namespace
 			g_sh.installing = true;
 			depsSrc = g_sh.depsSource;
 			g_sh.stage = Stage::Installing;
-			g_sh.phase = L"正在准备安装…";
+			g_sh.phase = g_sh.installedVersion.empty() ? L"正在准备安装…" : L"正在准备更新…";
 			g_sh.info.clear();
 			g_sh.detail.clear();
 			g_sh.detailError = false;
@@ -344,11 +358,26 @@ namespace
 			{
 				g_sh.stage = Stage::Done;
 				g_sh.progressTarget = 1000;
-				g_sh.phase = L"安装完成";
-				g_sh.info = L"FuFumidi v" + rel.version + L" 已安装到 " + r.installDir;
-				g_sh.detail = L"Python 依赖已就绪；点击「启动 FuFumidi」立即运行，目录可整体拷贝或删除";
 				g_sh.detailError = false;
 				g_sh.lastInstallDir = r.installDir;
+				g_sh.installedVersion = rel.version;
+				if (r.upgraded)
+				{
+					g_sh.phase = L"更新完成";
+					if (r.previousVersion.empty())
+						g_sh.info = L"FuFumidi 已更新到 v" + rel.version + L"（" + r.installDir + L"）";
+					else if (CompareVersions(r.previousVersion, rel.version) == 0)
+						g_sh.info = L"FuFumidi v" + rel.version + L" 已重新安装（" + r.installDir + L"）";
+					else
+						g_sh.info = L"FuFumidi 已从 v" + r.previousVersion + L" 更新到 v" + rel.version;
+					g_sh.detail = L"FuFumidiData 已保留，Python 依赖已就绪；点击「启动 FuFumidi」立即运行";
+				}
+				else
+				{
+					g_sh.phase = L"安装完成";
+					g_sh.info = L"FuFumidi v" + rel.version + L" 已安装到 " + r.installDir;
+					g_sh.detail = L"Python 依赖已就绪；点击「启动 FuFumidi」立即运行，目录可整体拷贝或删除";
+				}
 			}
 			else
 			{
@@ -484,7 +513,16 @@ namespace
 		switch (s.stage)
 		{
 		case Stage::Resolving: text = L"请稍候…"; enabled = false; break;
-		case Stage::Ready: text = L"安 装"; enabled = true; break;
+		case Stage::Ready:
+			enabled = true;
+			if (s.installedVersion.empty()) text = L"安 装";
+			else if (s.version.empty()) text = L"更 新";
+			else
+			{
+				int cmp = CompareVersions(s.installedVersion, s.version);
+				text = cmp < 0 ? L"升 级" : (cmp == 0 ? L"重新安装" : L"降 级");
+			}
+			break;
 		case Stage::Installing: text = L"安装中…"; enabled = false; break;
 		case Stage::Done: text = L"启动 FuFumidi"; enabled = true; break;
 		case Stage::Failed: text = L"重 试"; enabled = true; break;
@@ -965,6 +1003,12 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int)
 		return e == std::wstring::npos ? cmd.substr(p) : cmd.substr(p, e - p);
 	};
 	{
+		std::wstring rmDir = cmdArg(L"--rm-dir");
+		if (!rmDir.empty())
+		{
+			RemoveDirTree(rmDir);
+			return 0;
+		}
 		std::wstring zip = cmdArg(L"--local-zip");
 		if (!zip.empty()) SetDevLocalZip(zip);
 		if (cmd.find(L"--skip-version") != std::wstring::npos) SetDevSkipVersion(true);

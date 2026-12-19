@@ -34,6 +34,8 @@ struct InstallOutcome
 	bool canceled = false;
 	std::wstring error;
 	std::wstring installDir;
+	bool upgraded = false;           // an existing install was replaced (upgrade / reinstall / downgrade)
+	std::wstring previousVersion;    // version found in the target dir before the upgrade (may be empty)
 };
 
 // Queries the selected source for the newest FuFumidi release and its portable (unpacked) zip asset.
@@ -51,5 +53,9 @@ void SetDevSkipVersion(bool skip);
 std::wstring NormalizeInstallPath(const std::wstring& input);
 std::wstring DefaultInstallDir();
 std::wstring InstalledVersionIn(const std::wstring& dir);
+// Numeric dotted-version compare: -1 if a < b, 0 if equal, 1 if a > b.
+int CompareVersions(const std::wstring& a, const std::wstring& b);
+// Recursive delete helper (used by the detached "--rm-dir" cleanup mode).
+void RemoveDirTree(const std::wstring& dir);
 bool LaunchInstalled(const std::wstring& dir, std::wstring& err);
 bool DirLooksOccupied(const std::wstring& dir);
