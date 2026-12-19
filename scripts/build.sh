@@ -1,17 +1,21 @@
 #!/usr/bin/env bash
 # FuInstaller build script (MinGW-w64 via w64devkit).
-# Usage:  bash scripts/build.sh
-# Env:    W64DEVKIT=/path/to/w64devkit   (default: D:/FuInstaller_work/w64devkit/w64devkit)
+# Usage:  W64DEVKIT=/path/to/w64devkit bash scripts/build.sh
+#         (or simply put any MinGW-w64 g++ in PATH; w64devkit is only a convenience)
+# Env:    W64DEVKIT=/path/to/w64devkit   (default: D:/FuInstaller_work/w64devkit/w64devkit if present)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-DEVKIT="${W64DEVKIT:-/d/FuInstaller_work/w64devkit/w64devkit}"
-export PATH="$DEVKIT/bin:$PATH"
+if [ -n "${W64DEVKIT:-}" ]; then
+  export PATH="$W64DEVKIT/bin:$PATH"
+elif [ -d "/d/FuInstaller_work/w64devkit/w64devkit/bin" ]; then
+  export PATH="/d/FuInstaller_work/w64devkit/w64devkit/bin:$PATH"
+fi
 
 if ! command -v g++ >/dev/null 2>&1; then
-  echo "g++ not found. Set W64DEVKIT to a w64devkit / MinGW-w64 root." >&2
+  echo "g++ not found. Install MinGW-w64 (e.g. w64devkit) and set W64DEVKIT to its root, or put g++ in PATH." >&2
   exit 1
 fi
 

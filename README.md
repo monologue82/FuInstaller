@@ -1,11 +1,29 @@
 # FuInstaller
 
+<p align="center">
+  <img src="resources/logo.png" alt="FuInstaller logo" width="120" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/monologue82/FuInstaller/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/monologue82/FuInstaller" /></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg" /></a>
+  <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%20x64-lightgrey.svg" />
+</p>
+
 FuFumidi 的便携版安装器 —— 用 **MiaoUI（MiaoUILite）** 写的原生 Windows 小工具，用来取代 NSIS 安装包。
 
 - 只让用户选三样东西：**安装目录**、**下载源（GitHub / CNB）**、**依赖源（国内镜像 / 官方 PyPI）**
 - **不写死版本号**：每次运行自动向远端查询 FuFumidi 最新版本（GitHub `releases/latest` / CNB releases），按资产名后缀 `-win-x64-unpacked.zip` 动态匹配
 - 不下载 NSIS 安装包：直接拉取官方「绿色版全量包」并解压成**独立目录**（自带 Python 运行时、引擎、模型等完整环境）
+- 安装后自动校验 / 补装 Python 依赖；对已有安装执行**事务式升级**（暂存解压 → 目录交换 → 保留 `FuFumidiData` → 失败回滚）
 - 界面风格参考 **MToolBox**（深灰绿底、圆角卡片、侧栏步骤），带动画：步骤指示条滑动、状态点呼吸、进度条缓动 + 流光、阶段标题淡入上浮、主按钮呼吸
+- 单文件、静态链接、零运行库依赖（约 6 MB）
+
+## 下载
+
+从 [Releases](https://github.com/monologue82/FuInstaller/releases/latest) 下载 `FuInstaller.exe`，双击运行即可。安装器每次启动都会自动解析 FuFumidi 最新版，不需要随 FuFumidi 发版重新编译。
+
+> 完整流程、状态机、失败回滚矩阵与断点恢复见 [`docs/UPDATE_FLOW.md`](docs/UPDATE_FLOW.md)。
 
 ## 工作流程
 
@@ -47,13 +65,17 @@ CNB 镜像（`FuFuCloud-mirror/FuFuMIDI`）的 `v7.0.0` release 已补传 `FuFum
 
 ## 构建
 
-当前目录 `dist/FuInstaller.exe` 已用 **w64devkit（MinGW-w64 GCC 16, 静态链接）** 构建，产物单文件约 6 MB，无需额外运行库。
+发布用的 `FuInstaller.exe` 已用 **w64devkit（MinGW-w64 GCC 16, 静态链接）** 构建，产物单文件约 6 MB，无需额外运行库。
 
 ```bash
-# 默认在 D:/FuInstaller_work/w64devkit/w64devkit 查找工具链，可用 W64DEVKIT 覆盖
+# 方式一：已有 w64devkit，用 W64DEVKIT 指定根目录
+W64DEVKIT=/path/to/w64devkit bash scripts/build.sh
+# 方式二：把任意 MinGW-w64 的 bin 放进 PATH，直接构建
 bash scripts/build.sh
 # -> dist/FuInstaller.exe
 ```
+
+> 仓库里记录的默认路径是作者本机的 `D:/FuInstaller_work/w64devkit/w64devkit`，不存在时脚本会直接使用 PATH 中的 `g++`。
 
 说明：
 - MiaoUILite 官方推荐 VS2022(MSVC v143)，本机没有 MSVC，所以用 w64devkit 编译；为此在 `compat/` 放了两个 MinGW 兼容头（`textserv.h` 补 `ITextHost2 / ITextServices2`，`ShObjIdl_core.h` 转到 `shobjidl.h`），并对 `third_party/MiaoUILite` 打了 5 处 GCC 兼容小补丁，详见 `third_party/MiaoUILite/MINGW_PATCHES.md`（补丁都是 `#ifdef _MSC_VER` 分支/容忍性改动，MSVC 仍可原样编译）。
@@ -87,11 +109,13 @@ FuInstaller/
 ├─ third_party/
 │  ├─ MiaoUILite/     MiaoUI Lite 2.0.8 源码（LGPL-3.0，已打 GCC 补丁）
 │  └─ miniz/          miniz 3.1.2（MIT）
-├─ resources/         app.ico / app.rc
+├─ resources/         app.ico / app.rc / logo.png
 ├─ docs/
 │  └─ UPDATE_FLOW.md  FuFumidi 更新流程规范（状态机 / 事务升级 / 回滚 / 恢复）
 ├─ scripts/build.sh   构建脚本
-└─ dist/FuInstaller.exe
+├─ LICENSE            MIT License
+├─ THIRD_PARTY_NOTICES.md  第三方组件与许可证声明
+└─ dist/FuInstaller.exe（.gitignore 忽略，见 Releases）
 ```
 
 ## 状态与已知限制
@@ -100,3 +124,15 @@ FuInstaller/
 - 安装中关闭窗口不会中止后台解压线程之外的状态清理，可能在目标目录留下半成品；重新运行安装器覆盖即可。
 - 没有取消按钮（需求要求不提供更多选择）。
 - 自动更新自身：未实现（每次运行都会取最新版 FuFumidi）。
+
+## 开源协议
+
+- 本项目源码以 [MIT License](LICENSE) 开源，Copyright (c) 2026 FuFumidi。
+- 第三方组件：**MiaoUI Lite**（LGPL-3.0，完整源码位于 `third_party/MiaoUILite/`，本地 GCC 兼容补丁与行为修复见 [`third_party/MiaoUILite/MINGW_PATCHES.md`](third_party/MiaoUILite/MINGW_PATCHES.md)）、**miniz**（MIT，`third_party/miniz/`）。
+- 图标等品牌资源来自 FuFumidi 项目。
+- 详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## 相关项目
+
+- [FuFumidi](https://github.com/qdTXTbp/FuFumidi) —— 离线 MIDI 桌面工作站（本安装器的安装目标）
+- [MiaoUILite](https://github.com/Maplespe/MiaoUILite) —— 界面库
