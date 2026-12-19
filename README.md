@@ -28,6 +28,8 @@ FuFumidi 的便携版安装器 —— 用 **MiaoUI（MiaoUILite）** 写的原�
 
 ## 更新 / 升级已有安装
 
+> 完整流程、状态机、失败回滚矩阵与断点恢复见 [`docs/UPDATE_FLOW.md`](docs/UPDATE_FLOW.md)。
+
 - 选定目录下已有 `FuFumidi.exe` 时自动按升级处理：
   - 界面提示当前版本与目标版本（`检测到 v6.7.16，将升级到 v7.0.0 · 保留 FuFumidiData，旧版本文件自动清理`），主按钮相应变为 **升 级 / 重新安装 / 降 级**
   - 旧版所有程序文件（`resources/`、旧引擎、旧 site-packages 等）整体替换，不留残余；只有 `FuFumidiData` 被原样迁移保留
@@ -35,7 +37,7 @@ FuFumidi 的便携版安装器 —— 用 **MiaoUI（MiaoUILite）** 写的原�
   - 新版本依赖安装失败会自动回滚到旧版本
   - 旧版本备份由独立子进程 `FuInstaller.exe --rm-dir <目录>` 在后台删除（5 万个小文件实测需数分钟，不影响新版本使用；安装器关闭后子进程仍继续删）；若上次升级在两次改名之间异常中断，下次运行会自动把旧目录恢复回来，未删完的 `.fuinstaller_new_*` / `.fuinstaller_old_*` 也会被清扫
 
-目标目录规则：目录不存在则新建；已存在且为空可用；已是 FuFumidi 目录则原地覆盖升级（`FuFumidiData` 数据保留）；非空普通目录会被拒绝。
+目标目录规则：目录不存在则新建；已存在且为空可用；已是 FuFumidi 目录则走事务式升级（整目录替换、`FuFumidiData` 保留、失败回滚）；非空普通目录会被拒绝。
 
 ## CNB 下载源说明
 
@@ -86,6 +88,8 @@ FuInstaller/
 │  ├─ MiaoUILite/     MiaoUI Lite 2.0.8 源码（LGPL-3.0，已打 GCC 补丁）
 │  └─ miniz/          miniz 3.1.2（MIT）
 ├─ resources/         app.ico / app.rc
+├─ docs/
+│  └─ UPDATE_FLOW.md  FuFumidi 更新流程规范（状态机 / 事务升级 / 回滚 / 恢复）
 ├─ scripts/build.sh   构建脚本
 └─ dist/FuInstaller.exe
 ```
