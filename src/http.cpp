@@ -4,6 +4,12 @@
 #include <winhttp.h>
 #include <vector>
 #include <cstdlib>
+#include <atomic>
+#include <thread>
+#include <mutex>
+#include <chrono>
+#include <sstream>
+#include <algorithm>
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
@@ -163,7 +169,7 @@ HttpTextResult HttpGetText(const std::wstring& url, const std::wstring& acceptHe
 	return res;
 }
 
-HttpDownloadResult HttpDownloadFile(const std::wstring& url, const std::wstring& destPath,
+static HttpDownloadResult HttpDownloadSingle(const std::wstring& url, const std::wstring& destPath,
 	const HttpProgressFn& progress, const HttpCancelFn& canceled)
 {
 	HttpDownloadResult res;
@@ -285,4 +291,381 @@ HttpDownloadResult HttpDownloadFile(const std::wstring& url, const std::wstring&
 	}
 	if (res.error.empty()) res.error = L"下载失败";
 	return res;
+}
+
+// ---------------------------------------------------------------- segmented multi-thread download
+
+namespace
+{
+	// Content-Range: bytes 0-0/975604822  -> total
+	bool ParseContentRangeTotal(HINTERNET req, unsigned long long& total)
+	{
+		wchar_t buf[160] = { 0 };
+		DWORD len = sizeof(buf);
+		if (!WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX, buf, &len, WINHTTP_NO_HEADER_INDEX))
+			return false;
+		std::wstring s(buf);
+		size_t slash = s.rfind(L'/');
+		if (slash == std::wstring::npos) return false;
+		std::wstring t = s.substr(slash + 1);
+		if (t.empty() || t == L"*") return false;
+		wchar_t* endp = nullptr;
+		unsigned long long v = wcstoull(t.c_str(), &endp, 10);
+		if (!endp || *endp != 0 || v == 0) return false;
+		total = v;
+		return true;
+	}
+
+	void SaveDownloadState(const std::wstring& statePath, unsigned long long total, unsigned long long chunkSize,
+		const std::vector<unsigned char>& done)
+	{
+		std::string s = "FUFI1\n";
+		s += std::to_string(total) + " " + std::to_string(chunkSize) + " " + std::to_string(done.size()) + "\n";
+		for (size_t i = 0; i < done.size(); ++i)
+		{
+			if (!done[i]) continue;
+			s += std::to_string(i);
+			s += ' ';
+		}
+		s += "\n";
+		std::wstring tmp = statePath + L".tmp";
+		HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (h == INVALID_HANDLE_VALUE) return;
+		DWORD wr = 0;
+		WriteFile(h, s.data(), (DWORD)s.size(), &wr, nullptr);
+		CloseHandle(h);
+		MoveFileExW(tmp.c_str(), statePath.c_str(), MOVEFILE_REPLACE_EXISTING);
+	}
+
+	// 16 connections x 8 MiB work-stealing chunks. Each worker writes its chunk at its absolute
+	// offset into a pre-allocated .part file; completed chunks are recorded in a small .state
+	// sidecar so an interrupted run resumes where it stopped (also seeds from a contiguous
+	// prefix left behind by the previous single-stream downloader).
+	HttpDownloadResult HttpDownloadMulti(const std::wstring& url, const std::wstring& destPath,
+		unsigned long long total, const HttpProgressFn& progress, const HttpCancelFn& canceled)
+	{
+		HttpDownloadResult res;
+		const unsigned long long kChunkSize = 8ULL * 1024 * 1024;
+		const int kThreads = 16;
+		const int chunkCount = (int)((total + kChunkSize - 1) / kChunkSize);
+		const std::wstring statePath = destPath + L".state";
+		std::vector<unsigned char> done((size_t)chunkCount, 0);
+
+		// ---- resume / pre-allocate ----
+		HANDLE hFile = CreateFileW(destPath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+			nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (hFile == INVALID_HANDLE_VALUE)
+		{
+			res.error = util::Format(L"无法写入缓存文件：%s", util::Win32ErrorText(GetLastError()).c_str());
+			return res;
+		}
+		LARGE_INTEGER existing = {};
+		GetFileSizeEx(hFile, &existing);
+		unsigned long long curSize = (unsigned long long)existing.QuadPart;
+
+		bool loadedState = false;
+		{
+			HANDLE hs = CreateFileW(statePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (hs != INVALID_HANDLE_VALUE)
+			{
+				LARGE_INTEGER sz = {};
+				GetFileSizeEx(hs, &sz);
+				if (sz.QuadPart > 0 && sz.QuadPart < 1024 * 1024 && curSize == total)
+				{
+					std::string txt((size_t)sz.QuadPart, '\0');
+					DWORD got = 0;
+					if (ReadFile(hs, txt.data(), (DWORD)txt.size(), &got, nullptr) && got == txt.size())
+					{
+						std::istringstream iss(txt);
+						std::string magic;
+						unsigned long long stTotal = 0, stChunk = 0;
+						int stCount = 0;
+						if ((iss >> magic >> stTotal >> stChunk >> stCount) && magic == "FUFI1"
+							&& stTotal == total && stChunk == kChunkSize && stCount == chunkCount)
+						{
+							int idx = 0;
+							bool okParse = true;
+							while (iss >> idx)
+							{
+								if (idx < 0 || idx >= chunkCount) { okParse = false; break; }
+								done[(size_t)idx] = 1;
+							}
+							if (okParse) loadedState = true;
+						}
+					}
+				}
+				CloseHandle(hs);
+			}
+		}
+		if (!loadedState)
+		{
+			if (curSize > 0 && curSize < total)
+			{
+				// Seed from the contiguous prefix of the old single-stream downloader.
+				int full = (int)(curSize / kChunkSize);
+				if (full > chunkCount) full = chunkCount;
+				for (int i = 0; i < full; ++i) done[(size_t)i] = 1;
+			}
+			else if (curSize > total)
+			{
+				LARGE_INTEGER zero = {}; zero.QuadPart = 0;
+				SetFilePointerEx(hFile, zero, nullptr, FILE_BEGIN);
+				SetEndOfFile(hFile);
+			}
+			LARGE_INTEGER endPos = {};
+			endPos.QuadPart = (LONGLONG)total;
+			SetFilePointerEx(hFile, endPos, nullptr, FILE_BEGIN);
+			if (!SetEndOfFile(hFile))
+			{
+				res.error = util::Format(L"无法预分配缓存文件（需要 %s 可用空间）：%s",
+					util::SizeText(total).c_str(), util::Win32ErrorText(GetLastError()).c_str());
+				CloseHandle(hFile);
+				return res;
+			}
+			SaveDownloadState(statePath, total, kChunkSize, done);
+		}
+		CloseHandle(hFile);
+
+		unsigned long long doneBytes = 0;
+		for (int i = 0; i < chunkCount; ++i)
+		{
+			if (!done[(size_t)i]) continue;
+			doneBytes += (i == chunkCount - 1) ? (total - (unsigned long long)i * kChunkSize) : kChunkSize;
+		}
+
+		struct Shared
+		{
+			std::wstring url, destPath, statePath, err;
+			unsigned long long total = 0, chunkSize = 0;
+			int chunkCount = 0;
+			std::atomic<int> nextChunk{ 0 };
+			std::atomic<unsigned long long> inflight{ 0 };
+			std::atomic<unsigned long long> doneBytes{ 0 };
+			std::atomic<int> active{ 0 };
+			std::atomic<bool> failed{ false };
+			std::atomic<bool> canceled{ false };
+			std::atomic<bool> rangeUnsupported{ false };
+			std::mutex mtx;
+			std::vector<unsigned char> done;
+		} sh;
+		sh.url = url; sh.destPath = destPath; sh.statePath = statePath;
+		sh.total = total; sh.chunkSize = kChunkSize; sh.chunkCount = chunkCount;
+		sh.done = done;
+		sh.doneBytes.store(doneBytes);
+
+		auto worker = [&sh]()
+		{
+			for (;;)
+			{
+				if (sh.failed.load() || sh.canceled.load()) break;
+				int ci = sh.nextChunk.fetch_add(1);
+				if (ci >= sh.chunkCount) break;
+				{
+					std::lock_guard<std::mutex> lk(sh.mtx);
+					if (sh.done[(size_t)ci]) continue;
+				}
+				const unsigned long long start = (unsigned long long)ci * sh.chunkSize;
+				unsigned long long end = start + sh.chunkSize - 1;
+				if (end >= sh.total) end = sh.total - 1;
+				const unsigned long long expected = end - start + 1;
+				bool chunkOk = false;
+				for (int attempt = 0; attempt < 4 && !chunkOk; ++attempt)
+				{
+					if (sh.failed.load() || sh.canceled.load()) break;
+					if (attempt > 0) Sleep(200 * attempt);
+					RequestContext rc;
+					std::wstring oerr;
+					if (!OpenUrl(rc, sh.url, oerr))
+					{
+						std::lock_guard<std::mutex> lk(sh.mtx);
+						if (sh.err.empty()) sh.err = oerr;
+						continue;
+					}
+					std::wstring headers = util::Format(L"Accept: */*\r\nRange: bytes=%llu-%llu\r\n", start, end);
+					if (!WinHttpSendRequest(rc.req, headers.c_str(), (DWORD)headers.size(), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+						!WinHttpReceiveResponse(rc.req, nullptr))
+					{
+						DWORD e = GetLastError();
+						std::lock_guard<std::mutex> lk(sh.mtx);
+						if (sh.err.empty()) sh.err = HttpErrorText(e);
+						continue;
+					}
+					int status = 0;
+					QueryStatus(rc.req, status);
+					if (status == 200 && sh.chunkCount > 1)
+					{
+						sh.rangeUnsupported.store(true);
+						sh.failed.store(true);
+						break;
+					}
+					if (status != 206 && !(status == 200 && sh.chunkCount == 1))
+					{
+						std::lock_guard<std::mutex> lk(sh.mtx);
+						if (sh.err.empty()) sh.err = util::Format(L"下载失败：服务器返回 HTTP %d", status);
+						continue;
+					}
+					unsigned long long clen = QueryContentLength(rc.req);
+					if (clen && clen != expected)
+					{
+						std::lock_guard<std::mutex> lk(sh.mtx);
+						if (sh.err.empty()) sh.err = L"服务器返回的分段长度不一致";
+						continue;
+					}
+					HANDLE hw = CreateFileW(sh.destPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+						nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+					if (hw == INVALID_HANDLE_VALUE)
+					{
+						std::lock_guard<std::mutex> lk(sh.mtx);
+						if (sh.err.empty()) sh.err = util::Format(L"无法写入缓存文件：%s", util::Win32ErrorText(GetLastError()).c_str());
+						sh.failed.store(true);
+						break;
+					}
+					LARGE_INTEGER pos = {};
+					pos.QuadPart = (LONGLONG)start;
+					SetFilePointerEx(hw, pos, nullptr, FILE_BEGIN);
+					std::vector<char> buf(256 * 1024);
+					unsigned long long got = 0;
+					bool ioOk = true;
+					while (got < expected)
+					{
+						if (sh.canceled.load() || sh.failed.load()) { ioOk = false; break; }
+						DWORD want = (DWORD)std::min<unsigned long long>(buf.size(), expected - got);
+						DWORD rd = 0;
+						if (!WinHttpReadData(rc.req, buf.data(), want, &rd))
+						{
+							DWORD e = GetLastError();
+							std::lock_guard<std::mutex> lk(sh.mtx);
+							if (sh.err.empty()) sh.err = HttpErrorText(e);
+							ioOk = false;
+							break;
+						}
+						if (rd == 0) { ioOk = false; break; }
+						DWORD wr = 0;
+						if (!WriteFile(hw, buf.data(), rd, &wr, nullptr) || wr != rd)
+						{
+							std::lock_guard<std::mutex> lk(sh.mtx);
+							if (sh.err.empty()) sh.err = util::Format(L"写入缓存文件失败：%s", util::Win32ErrorText(GetLastError()).c_str());
+							ioOk = false;
+							sh.failed.store(true);
+							break;
+						}
+						got += rd;
+						sh.inflight.fetch_add(rd);
+					}
+					CloseHandle(hw);
+					if (ioOk && got == expected)
+					{
+						chunkOk = true;
+						sh.doneBytes.fetch_add(expected);
+						sh.inflight.fetch_sub(got);
+						std::lock_guard<std::mutex> lk(sh.mtx);
+						sh.done[(size_t)ci] = 1;
+						SaveDownloadState(sh.statePath, sh.total, sh.chunkSize, sh.done);
+					}
+					else
+					{
+						sh.inflight.fetch_sub(got);
+					}
+				}
+				if (!chunkOk)
+				{
+					if (!sh.canceled.load())
+					{
+						sh.failed.store(true);
+						std::lock_guard<std::mutex> lk(sh.mtx);
+						if (sh.err.empty()) sh.err = L"下载失败（分段重试后仍失败）";
+					}
+					break;
+				}
+			}
+			sh.active.fetch_sub(1);
+		};
+
+		const int nThreads = std::min(kThreads, std::max(1, chunkCount));
+		sh.active.store(nThreads);
+		std::vector<std::thread> threads;
+		threads.reserve((size_t)nThreads);
+		for (int i = 0; i < nThreads; ++i)
+			threads.emplace_back(worker);
+
+		auto lastReport = std::chrono::steady_clock::now();
+		unsigned long long lastGot = 0;
+		for (;;)
+		{
+			unsigned long long got = sh.doneBytes.load() + sh.inflight.load();
+			if (got > total) got = total;
+			auto now = std::chrono::steady_clock::now();
+			bool allDone = sh.active.load() == 0;
+			double since = std::chrono::duration<double>(now - lastReport).count();
+			if (progress && ((got != lastGot && since >= 0.1) || allDone))
+			{
+				progress(got, total);
+				lastReport = now;
+				lastGot = got;
+			}
+			if (allDone) break;
+			if (canceled && canceled() && !sh.canceled.load())
+				sh.canceled.store(true);
+			Sleep(40);
+		}
+		for (auto& t : threads) t.join();
+
+		unsigned long long finalGot = sh.doneBytes.load();
+		if (progress) progress(finalGot, total);
+
+		if (sh.canceled.load())
+		{
+			res.canceled = true;
+			res.error = L"已取消";
+			return res;
+		}
+		if (sh.rangeUnsupported.load())
+		{
+			res.fallback = true;
+			SilentRemove(destPath);
+			SilentRemove(statePath);
+			return res;
+		}
+		if (sh.failed.load() || finalGot != total)
+		{
+			std::lock_guard<std::mutex> lk(sh.mtx);
+			res.error = !sh.err.empty() ? sh.err
+				: util::Format(L"下载不完整（%s / %s）", util::SizeText(finalGot).c_str(), util::SizeText(total).c_str());
+			return res;
+		}
+		SilentRemove(statePath);
+		res.ok = true;
+		res.size = total;
+		return res;
+	}
+}
+
+HttpDownloadResult HttpDownloadFile(const std::wstring& url, const std::wstring& destPath,
+	const HttpProgressFn& progress, const HttpCancelFn& canceled)
+{
+	// Probe Range support + total size, then use the segmented downloader when possible.
+	unsigned long long total = 0;
+	bool rangeOk = false;
+	{
+		RequestContext rc;
+		std::wstring err;
+		if (OpenUrl(rc, url, err))
+		{
+			std::wstring headers = L"Accept: */*\r\nRange: bytes=0-0\r\n";
+			if (WinHttpSendRequest(rc.req, headers.c_str(), (DWORD)headers.size(), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+				WinHttpReceiveResponse(rc.req, nullptr))
+			{
+				int status = 0;
+				QueryStatus(rc.req, status);
+				if (status == 206 && ParseContentRangeTotal(rc.req, total))
+					rangeOk = true;
+			}
+		}
+	}
+	if (rangeOk && total > 0)
+	{
+		HttpDownloadResult mr = HttpDownloadMulti(url, destPath, total, progress, canceled);
+		if (!mr.fallback) return mr;
+	}
+	return HttpDownloadSingle(url, destPath, progress, canceled);
 }

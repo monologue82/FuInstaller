@@ -742,12 +742,6 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 	std::wstring cache = CacheDir();
 	std::wstring zipPath = cache + L"\\" + rel.assetName;
 	std::wstring partPath = zipPath + L".part";
-	unsigned long long haveSize = 0;
-	{
-		WIN32_FILE_ATTRIBUTE_DATA fad = {};
-		if (GetFileAttributesExW(LongPath(partPath).c_str(), GetFileExInfoStandard, &fad))
-			haveSize = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
-	}
 	bool zipReady = false;
 	bool usedLocalZip = false;
 	wchar_t envZip[1024] = { 0 };
@@ -782,12 +776,21 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 		progress(0);
 		auto t0 = std::chrono::steady_clock::now();
 		auto lastT = t0;
-		unsigned long long lastB = haveSize;
+		unsigned long long lastB = 0;
+		bool firstCb = true;
 		HttpProgressFn pf = [&](unsigned long long got, unsigned long long total)
 		{
 			auto now = std::chrono::steady_clock::now();
-			double dt = std::chrono::duration<double>(now - lastT).count();
 			bool final = (total && got >= total);
+			if (firstCb)
+			{
+				// resumed downloads start above zero: use the first sample as the speed baseline
+				firstCb = false;
+				lastT = now;
+				lastB = got;
+				if (!final) return;
+			}
+			double dt = std::chrono::duration<double>(now - lastT).count();
 			if (dt < 0.25 && !final) return;
 			double speed = dt > 0.001 ? (double)(got - lastB) / dt : 0.0;
 			lastT = now;
@@ -896,6 +899,7 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 		{
 			DeleteFileW(LongPath(zipPath).c_str());
 			DeleteFileW(LongPath(partPath).c_str());
+			DeleteFileW(LongPath(partPath + L".state").c_str());
 		}
 	}
 	if (!detailWarning.empty()) status(detailWarning);

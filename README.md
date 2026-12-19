@@ -13,7 +13,9 @@ FuFumidi 的便携版安装器 —— 用 **MiaoUI（MiaoUILite）** 写的原�
    - GitHub：`GET https://api.github.com/repos/qdTXTbp/FuFumidi/releases/latest`（API 不可用时回退到 `releases/latest` 跳转页）
    - CNB：`GET https://cnb.cool/FuFuCloud-mirror/FuFuMIDI/-/releases?page=1&page_size=100`，取 `is_latest` 的 release
    - 从资产里选以 `-win-x64-unpacked.zip` 结尾的文件；版本号 = `tag_name` 去掉前缀 `v`
-2. **下载**（WinHTTP，可断点续传 `Range`，缓存于 `%LOCALAPPDATA%\FuInstaller\cache`，进度带速度 / 剩余时间）
+2. **下载**（WinHTTP，**16 线程分段并发**：每段 8 MiB、工作窃取，写入预分配的 `.part`；`range 0-0` 探测总大小与 Range 支持，不支持则回退单流下载。缓存于 `%LOCALAPPDATA%\FuInstaller\cache`，进度带速度 / 剩余时间）
+   - 断点续传：完成的分段记录在同名 `.part.state` 里，中断后重开只补未完成分段；旧版单流下载留下的连续 `.part` 前缀也会自动接管（已完整覆盖的分段不重下）
+   - 每段失败自动重试 4 次，某个连接慢不会拖住其它段（工作窃取）
 3. **解压**（miniz，6 线程按连续区间写入目标目录，支持长路径与 UTF-8 条目名，逐文件 CRC 校验）
 4. **校验**（`FuFumidi.exe`、`resources\app.asar` 存在；PE 文件版本与目标版本一致）
 5. **配置 Python 依赖**：用装好的内置 Python 运行 `resources\app.asar.unpacked\engine\deps.py install --group all`
@@ -64,7 +66,7 @@ FuInstaller/
 ├─ src/
 │  ├─ main.cpp        MiaoUI 界面、动画循环、事件、CLI/headless 入口
 │  ├─ installer.h/cpp 版本解析、下载→解压→校验→Python 依赖→收尾流水线
-│  ├─ http.h/cpp      WinHTTP：GET 文本 + 可续传下载（代理自动发现）
+│  ├─ http.h/cpp      WinHTTP：GET 文本 + 16 线程分段下载（Range 探测 / .state 断点续传 / 单流回退）
 │  ├─ zipx.h/cpp      miniz 多线程解压（长路径/UTF-8/CRC）
 │  ├─ json.h/cpp      极小 JSON 解析器
 │  └─ strutil.h       字符串 / 时间 / 大小格式化

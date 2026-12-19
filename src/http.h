@@ -21,6 +21,7 @@ struct HttpDownloadResult
 	bool canceled = false;
 	std::wstring error;
 	unsigned long long size = 0;
+	bool fallback = false; // internal: ranged/multi download unsupported -> use single stream
 };
 
 HttpTextResult HttpGetText(const std::wstring& url, const std::wstring& acceptHeader, int timeoutMs = 20000);
