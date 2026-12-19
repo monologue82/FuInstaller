@@ -385,6 +385,7 @@ namespace
 
 	void OnSourceChanged(int index)
 	{
+		LogLine(L"[ui] source changed index=" + std::to_wstring(index));
 		if (!g_uiReady || g_suppressSourceEvent) return;
 		Source src = index == 1 ? Source::CNB : Source::GitHub;
 		Snapshot s = TakeSnapshot();
@@ -416,6 +417,13 @@ namespace
 		g_dirText = final;
 		RunOnUi([final]() { if (g_dirEdit) g_dirEdit->SetCurText(final); });
 		UpdateDirHint();
+	}
+
+	// UIComBox draws its title with the label's own frame (no text padding attribute),
+	// so prepend two spaces to match the edit box's 12px inner padding.
+	std::wstring SourceDisplayText(int index)
+	{
+		return index == 1 ? L"  CNB（国内镜像）" : L"  GitHub";
 	}
 
 	// ---------------------------------------------------------------- animations
@@ -609,7 +617,7 @@ namespace
 					float x = 260.0f + (barW + sw) * g_anim.shimmerPhase - sw;
 					if (x < 260.0f) x = 260.0f;
 					if (x + sw > 260.0f + barW) x = 260.0f + barW - sw;
-					g_shimmer->SetAttribute(L"frame", util::Format(L"%.0f,432,%.0f,8", x, sw));
+					g_shimmer->SetAttribute(L"frame", util::Format(L"%.0f,420,%.0f,8", x, sw));
 					g_shimmer->SetAttribute(L"alpha", L"56");
 					g_shimmer->SetAttribute(L"visible", L"true");
 				}
@@ -648,7 +656,7 @@ namespace
 			if (g_anim.phaseAnim > 1.0f) g_anim.phaseAnim = 1.0f;
 			float e = EaseOutCubic(g_anim.phaseAnim);
 			int alpha = (int)(255.0f * e);
-			int y = 448 + (int)((1.0f - e) * 5.0f);
+			int y = 438 + (int)((1.0f - e) * 5.0f);
 			g_phaseLabel->SetAttribute(L"alpha", std::to_wstring(alpha));
 			g_phaseLabel->SetAttribute(L"frame", util::Format(L"260,%d,360,24", y));
 		}
@@ -733,9 +741,10 @@ namespace
 <part><fill_round rc="0,0,0,0" value="8" color="38,40,36,255" /><draw_round rc="0,0,0,0" value="8" color="104,150,250,255" width="1" /></part>
 <part><fill_round rc="0,0,0,0" value="8" color="36,38,35,255" /><draw_round rc="0,0,0,0" value="8" color="50,52,47,255" width="1" /></part>
 )XML");
+		// UIListBox paints its own style with 4 states (normal/hover/pressed/disabled)
 		const std::wstring listPart = L"<part><fill_round rc=\"0,0,0,0\" value=\"8\" color=\"38,40,36,255\" /><draw_round rc=\"0,0,0,0\" value=\"8\" color=\"72,76,67,255\" width=\"1\" /></part>";
 		std::wstring listXml;
-		for (int i = 0; i < 8; ++i) listXml += listPart;
+		for (int i = 0; i < 4; ++i) listXml += listPart;
 		mgr->AddGeometryStyle(L"fi_combo_list", listXml);
 		mgr->AddGeometryStyle(L"fi_combo_item", LR"XML(
 <part></part>
@@ -771,7 +780,7 @@ namespace
     <UILabel name="step2" frame="44,224,180,22" text="下载与解压" font="Microsoft YaHei UI" fontSize="13" fontColor="138,140,133,255" />
     <UILabel name="step3" frame="44,264,180,22" text="安装完成" font="Microsoft YaHei UI" fontSize="13" fontColor="138,140,133,255" />
 
-    <UILabel frame="26,492,210,20" text="FuFumidi 便携版 · 独立目录" font="Microsoft YaHei UI" fontSize="11" fontColor="106,108,102,255" />
+    <UILabel frame="26,534,220,18" text="FuFumidi 便携版 · 独立目录" font="Microsoft YaHei UI" fontSize="11" fontColor="106,108,102,255" />
 
     <UILabel frame="260,26,300,32" text="安装 FuFumidi" font="Microsoft YaHei UI" fontSize="22" fontBold="true" fontColor="235,236,232,255" />
     <UIControl name="statusDot" frame="261,74,8,8" align="Absolute" bgColor="104,150,250,255" frameRound="4" />
@@ -795,19 +804,19 @@ namespace
       <UIEditBox name="dirEdit" frame="18,34,378,38" style="fi_edit" autoSize="false" inset="12,9,12,9" />
       <UIButton name="browseBtn" frame="404,34,74,38" style="fi_ghost" autoSize="false" text="浏览…" font="Microsoft YaHei UI" fontSize="13" fontColor="226,228,222,255" textAlign="5" />
       <UILabel frame="18,84,120,18" text="下载源" font="Microsoft YaHei UI" fontSize="12" fontColor="140,142,136,255" />
-      <UIComBox name="sourceBox" frame="18,106,250,36" autoSize="false" style="fi_combo" listStyle="fi_combo_list" itemStyle="fi_combo_item" itemHeight="32" iFont="Microsoft YaHei UI" iFontSize="13" iFontColor="226,228,222,255" iTextAlign="4" font="Microsoft YaHei UI" fontSize="13" fontColor="228,230,225,255" textAlign="4" inset="14,0,14,0" barWidth="6" button="false" />
+      <UIComBox name="sourceBox" frame="18,106,250,36" autoSize="false" style="fi_combo" listStyle="fi_combo_list" itemStyle="fi_combo_item" itemHeight="32" menuHeight="76" iFont="Microsoft YaHei UI" iFontSize="13" iFontColor="226,228,222,255" iTextAlign="4" font="Microsoft YaHei UI" fontSize="13" fontColor="228,230,225,255" textAlign="4" inset="14,0,14,0" barWidth="6" button="false" />
       <UILabel frame="244,116,18,16" text="▾" font="Microsoft YaHei UI" fontSize="12" fontColor="140,142,136,255" msgLgnore="true" msgFilter="true" />
       <UILabel frame="288,112,196,22" text="CNB 缺包时自动改用 GitHub" font="Microsoft YaHei UI" fontSize="11" fontColor="112,114,108,255" />
     </UIControl>
 
-    <UIProgBar name="prog" frame="260,432,496,8" style="fi_progress" maxValue="1000" value="0" />
-    <UIControl name="shimmer" frame="260,432,36,8" align="Absolute" bgColor="255,255,255,255" frameRound="4" alpha="0" visible="false" />
+    <UIProgBar name="prog" frame="260,420,496,8" style="fi_progress" maxValue="1000" value="0" />
+    <UIControl name="shimmer" frame="260,420,36,8" align="Absolute" bgColor="255,255,255,255" frameRound="4" alpha="0" visible="false" />
 
-    <UILabel name="phaseLabel" frame="260,448,360,24" text="正在获取最新版本…" font="Microsoft YaHei UI" fontSize="14" fontBold="true" fontColor="235,236,232,255" />
-    <UILabel name="infoLabel" frame="260,472,360,20" text="" font="Microsoft YaHei UI" fontSize="12" fontColor="140,142,136,255" />
-    <UILabel name="detailLabel" frame="260,492,360,32" text="" font="Microsoft YaHei UI" fontSize="11" fontColor="120,122,115,255" />
+    <UILabel name="phaseLabel" frame="260,438,360,24" text="正在获取最新版本…" font="Microsoft YaHei UI" fontSize="14" fontBold="true" fontColor="235,236,232,255" />
+    <UILabel name="infoLabel" frame="260,462,360,18" text="" font="Microsoft YaHei UI" fontSize="12" fontColor="140,142,136,255" />
+    <UILabel name="detailLabel" frame="260,486,496,40" text="" font="Microsoft YaHei UI" fontSize="11" fontColor="120,122,115,255" />
 
-    <UIButton name="installBtn" frame="628,452,128,40" style="fi_primary" autoSize="false" text="安 装" font="Microsoft YaHei UI" fontSize="14" fontBold="true" fontColor="255,255,255,255" textAlign="5" />
+    <UIButton name="installBtn" frame="628,438,128,40" style="fi_primary" autoSize="false" text="安 装" font="Microsoft YaHei UI" fontSize="14" fontBold="true" fontColor="255,255,255,255" textAlign="5" />
   </UIControl>
 </UIControl>
 )XML";
@@ -828,6 +837,8 @@ namespace
 		}
 		if (event == Event_ListBox_ItemChanged && control == g_sourceBox)
 		{
+			// UIComBox already reset the text to the raw item label; restore the padded form.
+			if (g_sourceBox) g_sourceBox->SetText(SourceDisplayText((int)param));
 			OnSourceChanged((int)param);
 			return true;
 		}
@@ -953,10 +964,22 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int)
 		return 1;
 	}
 
-	MWindowCtx* ctx = engine.CreateWindowCtx(UIRect(0, 0, 800, 572), MiaoUI::MWindowType::Normal, L"FuInstaller — FuFumidi 便携版安装程序", true, true);
+	// MiaoUI treats the rect as the *outer* window size (and later rescales it by DPI).
+	// 806x601 outer minus the thin frame after stripping WS_THICKFRAME = 800x572 client,
+	// matching the fixed layout canvas exactly.
+	MWindowCtx* ctx = engine.CreateWindowCtx(UIRect(0, 0, 806, 601), MiaoUI::MWindowType::Normal, L"FuInstaller — FuFumidi 便携版安装程序", true, true);
 	if (!ctx) return 1;
 	g_ctx = ctx;
 	g_base = ctx->Base();
+
+	// Remove the resize frame so the fixed 800x572 layout can never drift.
+	{
+		HWND hwnd = ctx->Base()->GetWindowHandle<HWND>();
+		LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+		style &= ~(WS_THICKFRAME | WS_MAXIMIZEBOX);
+		SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+		SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+	}
 
 	UIResourceMgr* mgr = ctx->Base()->GetResourceMgr();
 	ctx->XML()->LoadDefaultStyle();
@@ -1015,6 +1038,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int)
 			b->SetText(L"CNB（国内镜像）");
 			g_sourceBox->AddItem(b, -1, false);
 			g_sourceBox->SetCurSelItem(0, false);
+			g_sourceBox->SetText(SourceDisplayText(0));
 			g_suppressSourceEvent = false;
 		}
 		g_anim.cValVer = L"正在获取…";
@@ -1030,10 +1054,11 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR lpCmdLine, int)
 
 	if (!inited) return 1;
 
-	// window icon + immersive dark title bar
+	// window icon + immersive dark title bar + exact client size
 	{
 		HICON icon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1));
 		HWND hwnd = ctx->Base()->GetWindowHandle<HWND>();
+
 		if (icon)
 		{
 			SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)icon);
