@@ -1167,7 +1167,7 @@ InstallOutcome RunInstall(const ReleaseInfo& rel, const std::wstring& targetDir,
 		meta += "\"installedAt\":\"" + util::WideToUtf8(util::TimeStampIsoUtc()) + "\",";
 		if (swapped)
 			meta += "\"previousVersion\":\"" + util::WideToUtf8(existingVersion) + "\",";
-		meta += "\"installer\":\"FuInstaller 1.0.1\",";
+		meta += "\"installer\":\"FuInstaller 1.0.2\",";
 		meta += "\"pythonDeps\":\"" + std::string(depsSkipped ? "skipped" : "ok") + "\",";
 		meta += "\"depsSource\":\"" + std::string(depsSource == DepsSource::Global ? "global" : "cn") + "\"";
 		meta += "}\n";

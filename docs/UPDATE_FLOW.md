@@ -1,6 +1,6 @@
 # FuFumidi 更新流程（FuInstaller 便携版）
 
-> 适用版本：FuInstaller 1.0.1+ · FuFumidi 7.0.0 起
+> 适用版本：FuInstaller 1.0.2+ · FuFumidi 7.0.0 起
 > 对应实现：`src/main.cpp`（界面状态机 / CLI）、`src/installer.cpp`（流水线）、`src/http.cpp`（分段下载）、`src/zipx.cpp`（并发解压）
 > 本文描述的是 **FuInstaller 的「安装 / 升级 / 重装 / 降级」全流程**，以及每一步的失败处理与数据保护规则。
 
@@ -250,7 +250,7 @@
      "size": 975604822,
      "installedAt": "2026-12-19T12:00:00Z",
      "previousVersion": "6.7.16",
-     "installer": "FuInstaller 1.0.1",
+     "installer": "FuInstaller 1.0.2",
      "pythonDeps": "ok",
      "depsSource": "cn"
    }
